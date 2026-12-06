@@ -1,5 +1,5 @@
 //
-//  AnalyticsAPIErrorResponseTests.swift
+//  APIErrorResponseTests.swift
 //  iWolfAnalyticsKIT
 //
 //  Created by silenGSR on 20/11/2026.
@@ -24,7 +24,7 @@ struct AnalyticsAPIErrorResponseTests {
         """
 
         let response = try JSONDecoder().decode(
-            AnalyticsAPIErrorResponse.self,
+            APIErrorResponse.self,
             from: Data(json.utf8)
         )
 
@@ -45,7 +45,7 @@ struct AnalyticsAPIErrorResponseTests {
         """
 
         let response = try JSONDecoder().decode(
-            AnalyticsAPIErrorResponse.self,
+            APIErrorResponse.self,
             from: Data(json.utf8)
         )
 
@@ -66,7 +66,7 @@ struct AnalyticsAPIErrorResponseTests {
         """
 
         let response = try JSONDecoder().decode(
-            AnalyticsAPIErrorResponse.self,
+            APIErrorResponse.self,
             from: Data(json.utf8)
         )
 
@@ -86,7 +86,7 @@ struct AnalyticsAPIErrorResponseTests {
 
         #expect(throws: DecodingError.self) {
             try JSONDecoder().decode(
-                AnalyticsAPIErrorResponse.self,
+                APIErrorResponse.self,
                 from: Data(json.utf8)
             )
         }

@@ -76,7 +76,7 @@ struct AnalyticsAPIClient: Sendable {
         }
 
         let errorResponse = try? JSONDecoder().decode(
-            AnalyticsAPIErrorResponse.self,
+            APIErrorResponse.self,
             from: data
         )
 

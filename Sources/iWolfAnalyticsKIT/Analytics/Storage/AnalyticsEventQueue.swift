@@ -15,31 +15,9 @@ public actor AnalyticsEventQueue {
 
     public init(directoryURL: URL? = nil) throws {
 
-        let directory: URL
-
-        if let directoryURL {
-            directory = directoryURL
-        } else {
-            let applicationSupport = try FileManager.default.url(
-                for: .applicationSupportDirectory,
-                in: .userDomainMask,
-                appropriateFor: nil,
-                create: true
-            )
-
-            let bundleIdentifier = Bundle.main.bundleIdentifier
-                ?? "iWolfAnalytics"
-
-            directory = applicationSupport
-                .appendingPathComponent(
-                    bundleIdentifier,
-                    isDirectory: true
-                )
-                .appendingPathComponent(
-                    "Analytics",
-                    isDirectory: true
-                )
-        }
+        let directory = try StorageDirectory.analytics.resolve(
+            directoryURL: directoryURL
+        )
 
         try FileManager.default.createDirectory(
             at: directory,
