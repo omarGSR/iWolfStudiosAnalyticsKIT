@@ -20,7 +20,19 @@ struct AnalyticsSyncPolicy: Sendable {
         self.minEventsToSync = configuration.minEventsToSyncScheduler
         self.forcedSyncInterval = configuration.forcedSyncIntervalScheduler
     }
-
+    
+#if DEBUG
+    init(
+        syncInterval: TimeInterval,
+        minEventsToSync: Int,
+        forcedSyncInterval: TimeInterval
+    ) {
+        self.syncInterval = syncInterval
+        self.minEventsToSync = minEventsToSync
+        self.forcedSyncInterval = forcedSyncInterval
+    }
+#endif
+    
     /// Evaluates whether an automatic sync is due.
     ///
     /// - Parameters:

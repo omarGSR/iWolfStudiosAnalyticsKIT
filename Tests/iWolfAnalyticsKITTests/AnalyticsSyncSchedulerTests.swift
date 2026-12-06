@@ -433,7 +433,10 @@ struct AnalyticsSyncSchedulerTests {
             appKey: "awakenest",
             batchSize: batchSize,
             maxRetries: 4,
-            maxSimultaneousRequests: 1
+            maxSimultaneousRequests: 1,
+            syncIntervalScheduler: syncInterval,
+            minEventsToSyncScheduler: minEventsToSync,
+            forcedSyncIntervalScheduler: forcedSyncInterval
         )
 
         let manager = AnalyticsSyncManager(
@@ -444,7 +447,7 @@ struct AnalyticsSyncSchedulerTests {
                 session: session
             )
         )
-
+        
         let policy = AnalyticsSyncPolicy(
             syncInterval: syncInterval,
             minEventsToSync: minEventsToSync,

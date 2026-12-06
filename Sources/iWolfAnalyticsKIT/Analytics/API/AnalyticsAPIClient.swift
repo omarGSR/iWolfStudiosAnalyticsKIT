@@ -30,14 +30,14 @@ enum AnalyticsAPIResult: Sendable {
 struct AnalyticsAPIClient: Sendable {
 
     private let baseURL: URL
-    private let session: URLSession
+    private let httpClient: HTTPClient
 
     init(
         baseURL: URL,
         session: URLSession = .shared
     ) {
         self.baseURL = baseURL
-        self.session = session
+        self.httpClient = HTTPClient(session: session)
     }
 
     /// Sends a batch of analytics events.
@@ -63,11 +63,7 @@ struct AnalyticsAPIClient: Sendable {
 
         request.httpBody = try AnalyticsJSONEncoder.encode(batch)
 
-        let (data, response) = try await session.data(for: request)
-
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw URLError(.badServerResponse)
-        }
+        let (data, httpResponse) = try await httpClient.execute(request)
 
         if (200...299).contains(httpResponse.statusCode) {
 

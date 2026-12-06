@@ -44,7 +44,19 @@ actor AnalyticsSyncScheduler {
         self.syncManager = syncManager
         self.policy = AnalyticsSyncPolicy(configuration: configuration)
     }
-
+    
+#if DEBUG
+    init(
+        queue: AnalyticsEventQueue,
+        syncManager: AnalyticsSyncManager,
+        policy: AnalyticsSyncPolicy
+    ) {
+        self.queue = queue
+        self.syncManager = syncManager
+        self.policy = policy
+    }
+#endif
+    
     // MARK: - Lifecycle
 
     func start() async {

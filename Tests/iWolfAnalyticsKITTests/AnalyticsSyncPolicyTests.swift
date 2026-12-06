@@ -12,7 +12,13 @@ import Testing
 @Suite("Analytics Sync Policy")
 struct AnalyticsSyncPolicyTests {
 
-    private let policy = AnalyticsSyncPolicy()
+    private let policy = AnalyticsSyncPolicy(
+        configuration: AnalyticsConfiguration(
+            syncIntervalScheduler: 180,
+            minEventsToSyncScheduler: 3,
+            forcedSyncIntervalScheduler: 900
+        )
+    )
 
     @Test("Empty queue never triggers sync")
     func emptyQueue() {
@@ -111,9 +117,11 @@ struct AnalyticsSyncPolicyTests {
     @Test("Custom intervals are respected")
     func customIntervals() {
         let customPolicy = AnalyticsSyncPolicy(
-            syncInterval: 60,
-            minEventsToSync: 5,
-            forcedSyncInterval: 300
+            configuration: AnalyticsConfiguration(
+                syncIntervalScheduler: 60,
+                minEventsToSyncScheduler: 5,
+                forcedSyncIntervalScheduler: 300
+            )
         )
 
         #expect(customPolicy.shouldSync(
