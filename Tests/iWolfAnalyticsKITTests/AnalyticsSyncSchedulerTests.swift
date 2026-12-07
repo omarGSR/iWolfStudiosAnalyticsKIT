@@ -658,15 +658,17 @@ private final class SchedulerMockURLProtocol: URLProtocol {
     private func deliver(mode: Mode) {
 
         let shouldDeliver = stateLock.withLock {
-            () -> Bool in
+            () -> Bool? in
 
             guard !finished else {
-                return false
+                return nil
             }
 
             finished = true
             return !cancelled
         }
+
+        guard let shouldDeliver else { return }
 
         Self.storage.lock.withLock {
             Self.storage.activeRequests -= 1

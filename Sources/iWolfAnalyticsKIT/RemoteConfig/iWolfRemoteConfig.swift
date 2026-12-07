@@ -24,6 +24,13 @@ public actor iWolfRemoteConfig {
     private var needsPersistence = false
     
     private var fetchTask: Task<Void, Error>?
+
+    // Internal diagnostics for deterministic concurrency tests.
+    private(set) var joinedFetchCount = 0
+    var observerCount: Int { observers.count }
+    var isAutomaticSyncRunning: Bool {
+        get async { await scheduler?.isRunning ?? false }
+    }
     
     private var retryAfterDate: Date?
     private var isSyncEnabled = false
@@ -139,6 +146,8 @@ public actor iWolfRemoteConfig {
     private func fetchIfNeeded() async throws {
 
         if let fetchTask {
+            joinedFetchCount += 1
+            defer { joinedFetchCount -= 1 }
             return try await fetchTask.value
         }
 
