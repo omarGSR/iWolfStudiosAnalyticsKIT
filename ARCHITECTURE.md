@@ -2,11 +2,9 @@
 
 ## 1. Alcance y estado
 
-Este documento describe la arquitectura del SDK Swift de iWolf Studios Analytics, revisada el **21 de noviembre de 2026** antes de su integración con AwakeNest.
+Revisión del código del 7 de diciembre de 2026. Un único producto y target Swift Package contiene dos servicios independientes: Analytics y Remote Config. Comparten infraestructura de red, identidad y resolución de directorios, pero no configuración, cola ni scheduler.
 
-**Fuentes utilizadas:** archivos actualizados `iWolfAnalyticsKIT.swift`, `AnalyticsSyncScheduler.swift`, tests de manager/scheduler/SDK y código fuente del ZIP de referencia. El ZIP es **anterior** a varias correcciones recientes: cuando difiere de los tests o de las decisiones verificadas durante la revisión, se indica explícitamente. No debe considerarse un snapshot íntegro de la última rama.
-
-## 2. Componentes
+## 2. Componentes de Analytics
 
 | Componente | Responsabilidad |
 | --- | --- |
@@ -82,7 +80,7 @@ No hay un hook público de cierre obligatorio. El almacenamiento persistente evi
 
 ## 5. Cola persistente
 
-La cola almacena eventos con sus identificadores y contador de reintentos. La implementación de referencia utiliza `Application Support/<bundle identifier>/Analytics/events_queue.json` y codificación JSON con fechas ISO 8601.
+La cola almacena eventos con sus identificadores y contador de reintentos. La implementación actual utiliza `Application Support/<bundle identifier>/Analytics/events_queue.json` y codificación JSON con fechas ISO 8601.
 
 Operaciones principales:
 
@@ -90,31 +88,29 @@ Operaciones principales:
 - `peek`: consultar los eventos FIFO, con exclusión de UUID ya reservados.
 - `remove(ids:)`: retirar eventos aceptados o descartados.
 - `incrementRetryCount(for:)`: aumentar reintentos **solo** cuando corresponde a un rechazo individual temporal.
-- `removeAll()`: persistir la cola vacía y limpiar memoria, incorporado en la revisión posterior al ZIP.
+- `removeAll()`: persistir la cola vacía y limpiar memoria, disponible en el código actual.
 
 Si una escritura de persistencia falla, la operación no debe tratarse como completada. La cola sobrevive a reinicios de proceso siempre que su archivo permanezca accesible.
 
 ## 6. Política de sincronización automática
 
-**Valores acordados para producción:**
+**Valores por defecto actuales:**
 
 | Condición | Acción |
 | --- | --- |
 | Cola vacía | No sincronizar. |
 | Cola alcanza tamaño efectivo del batch (20 por defecto) | Sincronizar inmediatamente. |
-| Hay al menos 3 eventos sin completar batch | Sincronizar tras 120 segundos de antigüedad del evento más antiguo. |
-| Hay 1–2 eventos | Forzar evaluación/sincronización a los 10 minutos. |
+| Hay al menos 3 eventos sin completar batch | Sincronizar tras 300 segundos de antigüedad del evento más antiguo. |
+| Hay 1–2 eventos | Forzar evaluación/sincronización a los 20 minutos. |
 | Manager en backoff | Esperar hasta `nextRetryAt`. |
 | Intento sin progreso de cola | Aplicar cooldown para evitar bucles rápidos. |
 | Manager detenido | No programar nuevas solicitudes. |
-
-**Verificación pendiente:** el ZIP de referencia todavía define 180 segundos y 15 minutos en `AnalyticsLimits.swift`. La política de 120 segundos/10 minutos procede de la decisión de diseño posterior y debe comprobarse en la rama final.
 
 El scheduler usa `generation` para invalidar evaluaciones antiguas tras stop/restart; `evaluationGeneration` y `needsEvaluation` coordinan evaluaciones sin recursión. Cancela tareas programadas al detenerse y vuelve a evaluar al reiniciarse.
 
 ## 7. Concurrencia y selección de batches
 
-`AnalyticsSyncManager` reserva eventos para evitar que dos peticiones HTTP seleccionen los mismos UUID. La configuración limita la cantidad de peticiones simultáneas (2 por defecto en la implementación de referencia; máximo configurable hasta 4).
+`AnalyticsSyncManager` reserva eventos para evitar que dos peticiones HTTP seleccionen los mismos UUID. La configuración limita la cantidad de peticiones simultáneas (2 por defecto en la implementación actual; máximo configurable hasta 4).
 
 La revisión del manager confirmó este comportamiento:
 
@@ -183,29 +179,60 @@ El contrato definitivo de producción debe validarse con la API desplegada, espe
 
 ## 10. Instalación y datos técnicos
 
-`AnalyticsInstallationManager` mantiene un UUID de instalación en `UserDefaults`, bajo la clave `iWolfAnalytics.installationUUID` en el código de referencia. `AnalyticsDeviceInfo` recoge versión de app, versión del sistema, identificador técnico del modelo de dispositivo y país cuando están disponibles.
+`AnalyticsInstallationManager` mantiene un UUID de instalación en `UserDefaults`, bajo la clave `iWolfAnalytics.installationUUID` en el código actual. `AnalyticsDeviceInfo` recoge versión de app, versión del sistema, identificador técnico del modelo de dispositivo y país cuando están disponibles.
 
 Estos identificadores no deben confundirse con `sessionUUID` (opcional, por evento) ni con `event_uuid` (único por evento). La revisión no constituye una auditoría de privacidad ni verifica la política de conservación del backend.
 
-## 11. Cobertura y límites de validación
+## 11. Core compartido
 
-La última ejecución comunicada de la suite fue de **114 tests correctos**. Se han revisado pruebas de:
+| Componente | Responsabilidad |
+| --- | --- |
+| `HTTPClient` | Transporte URLSession y validación de HTTPURLResponse; permite inyección de sesión. |
+| `APIErrorResponse` / `APIErrorDetail` | Decodificación común de error.code y error.message. |
+| `InstallationManager` | Actor compartido, UUID persistente y caché en memoria. |
+| `StorageDirectory` | Directorios Analytics y RemoteConfig bajo Application Support/bundle identifier. |
+| `UserDefaults.resolve` | Suite opcional; usa standard si no puede resolverla. |
 
-- Persistencia y creación única de `app_open`.
-- Configuración concurrente.
-- `track()` que no espera la respuesta HTTP.
-- Sincronización automática y manual, stop/restart y reactivación.
-- Backoff y prevención de bucles sin progreso.
-- Errores permanentes y vaciado persistente de cola.
-- Batches concurrentes con distintos órdenes de respuesta.
+El UUID usa la clave histórica `iWolfAnalytics.installationUUID`. Analytics conserva su gestión de versión por separado. El fallback de directorio cuando no existe bundle identifier es `iWolfAnalytics`.
 
-La suite verde no sustituye la integración real. Antes de publicar AwakeNest, validar el flujo completo aplicación → SDK → backend → dashboard y la versión definitiva de `AnalyticsLimits.swift`.
+## 12. Remote Config: componentes y flujo
 
-## 12. Decisiones de diseño pendientes de ampliar
+| Componente | Responsabilidad |
+| --- | --- |
+| `iWolfRemoteConfig` | Actor público, configuración, snapshot, deduplicación, observadores y ciclo de vida. |
+| `IWRemoteConfigConfiguration` / `IWRemoteConfigLimits` | Configuración y límites temporales. |
+| `RemoteConfigAPIClient` / `RemoteConfigEndpoint` / `RemoteConfigAPIResponse` | GET condicional, contrato y errores. |
+| `RemoteConfigParameter` / `RemoteConfigValue` / `RemoteConfigJSONValue` | Decodificación tipada y JSON anidado. |
+| `RemoteConfigSnapshot` / `RemoteConfigStorage` | Snapshot completo y caché atómica por entorno y app key. |
+| `RemoteConfigScheduler` | Polling, jitter, reset y cancelación. |
+| `IWRemoteConfigKey` / `IWRemoteConfigChanges` | Lectura tipada con default y diferencias entre snapshots. |
+| `IWRemoteConfigObserver` | Adaptador Combine en MainActor. |
 
-- Integración de AwakeNest y catálogo estable de nombres/metadatos de eventos.
-- Verificación final de los valores del scheduler en el repositorio actual.
-- Pruebas reales de red, cierre/reapertura de la aplicación y revisión de sandbox de macOS.
-- Documentar la política de privacidad y retención del backend si se expone al usuario final.
+```text
+configure → load cache → publish cached changes → initial fetch
+                                      ↓
+manual fetch / scheduler → shared fetchTask → HTTPClient
+                                      ↓
+                         200: validate → replace snapshot → persist → notify
+                         304: retain snapshot → retry pending persistence
+                         error: retain snapshot → retry on later cycle
+```
 
-No se plantea ampliar el alcance del SDK para completar esta primera integración.
+La configuración reserva una generación antes de lanzar el fetch inicial. `stop()` invalida la generación y cancela el scheduler, no la petición compartida en curso. `start()` hace un fetch inicial y solo arranca el scheduler si la generación sigue vigente. Las llamadas concurrentes esperan `fetchTask.value`; el contador interno `joinedFetchCount` mide las llamadas que se unen. Un fetch manual resetea el scheduler activo incluso si falla. El scheduler usa su propia generación para impedir que una tarea antigua limpie una nueva.
+
+El snapshot se reemplaza íntegramente, no se fusiona. La comparación usa valores tipados, no la versión ni la fecha. Las nuevas claves forman parte de `updated`; las eliminadas de `deleted`. El JSON se normaliza con sortedKeys. Los observadores reciben cambios no vacíos y replay inicial si existen valores. La terminación del stream elimina la continuación mediante una tarea del actor.
+
+El almacenamiento usa `snapshot_<SHA256>.json`, con hash de URL base sin barras exteriores, salto de línea y app key. Guarda versión, ETag, valores y fetchedAt. Un fallo de escritura mantiene el nuevo snapshot en memoria, notifica cambios y propaga el error al fetch manual; `needsPersistence` permite reintentar en un 304 posterior. Un fallo de lectura se trata como ausencia de caché.
+
+El scheduler aplica ±5 % en RELEASE, no en DEBUG. El intervalo periódico se limita al rango de configuración; Retry-After puede extenderlo. El actor bloquea también los fetches manuales durante el plazo de rate limit. Los errores automáticos se silencian y se vuelve a intentar en el ciclo siguiente; no se aplica la política stopAndClear de Analytics. Véase [REMOTE_CONFIG.md](REMOTE_CONFIG.md) para contrato y uso.
+
+## 13. Pruebas y límites
+
+Última ejecución comunicada por el desarrollador: **133 tests correctos**. No se ha ejecutado de nuevo la suite para esta revisión documental. El paquete utiliza Swift Testing y mocks URLProtocol, directorios temporales e inyección interna de dependencias.
+
+- Analytics: configuración concurrente, cola, serialización, errores, selección y envío concurrente, scheduler, instalación y ciclo de vida.
+- `RemoteConfigTests`: jitter parametrizado, límites, Retry-After, cambios, almacenamiento, scheduler, defaults y enteros inválidos.
+- `RemoteConfigAdvancedTests`: HTTP 200/304/429/500, snapshot inválido, caché ante fallo, replay/eliminación y reintento de persistencia.
+- `RemoteConfigConcurrencyTests`: fetch compartido parametrizado por status, stop durante fetch inicial y restart, múltiples observadores y cancelación.
+
+La suite verde no constituye una auditoría de carreras. Queda por verificar específicamente el reset temporal tras fetch manual y la seguridad de los mocks bajo cancelación. No hay un test específico de activación del jitter por configuración de build. La integración local de Remote Config con AwakeNest se ha probado durante el desarrollo; faltan validaciones de publicación, sandbox, suspensión/reanudación y entorno real de producción. No se ha auditado privacidad ni retención del backend.

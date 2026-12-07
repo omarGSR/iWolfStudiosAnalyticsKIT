@@ -1,0 +1,165 @@
+# iWolfAnalyticsKIT — Analytics
+
+SDK de analítica de **iWolf Studios** distribuido como **Swift Package**, diseñado para registrar eventos de aplicaciones iOS y macOS y enviarlos al backend de iWolf Studios Analytics mediante una cola persistente.
+
+Guía de integración de Analytics. Para instalación y requisitos, consulta [README.md](README.md).
+
+## Inicio rápido
+
+```swift
+import iWolfAnalyticsKIT
+
+let configuration = AnalyticsConfiguration(
+    baseURL: URL(string: "https://api.iwolfstudios.io")!,
+    appKey: Bundle.main.bundleIdentifier ?? ""
+)
+
+try await iWolfAnalyticsKIT.shared.configure(configuration)
+```
+
+`configure(_:)`:
+
+1. Prepara la cola persistente, el cliente HTTP, el manager y el scheduler.
+2. Guarda **un** evento `app_open` por inicialización correcta del SDK en el proceso.
+3. Activa la sincronización automática.
+4. Es idempotente: llamadas repetidas o concurrentes no duplican la inicialización.
+
+La URL y la app key anteriores son los valores por defecto. La app key debe corresponder a una aplicación registrada.
+
+### Configuración personalizada
+
+El SDK permite personalizar el tamaño de los lotes, los reintentos, la concurrencia y los intervalos de sincronización automática.
+
+```swift
+let configuration = AnalyticsConfiguration(
+    baseURL: URL(string: "https://api.iwolfstudios.io")!,
+    appKey: Bundle.main.bundleIdentifier ?? "",
+    batchSize: 20,
+    maxRetries: 4,
+    maxSimultaneousRequests: 2,
+    syncIntervalScheduler: 5 * 60,
+    minEventsToSyncScheduler: 3,
+    forcedSyncIntervalScheduler: 20 * 60
+)
+
+try await iWolfAnalyticsKIT.shared.configure(configuration)
+```
+
+Los intervalos se expresan en segundos. Los parámetros se validan automáticamente para mantenerse dentro de los límites admitidos.
+
+La política automática intenta sincronizar cuando se alcanza el tamaño del batch, cuando hay suficientes eventos pendientes durante la comprobación periódica o cuando se alcanza el intervalo de sincronización forzada.
+
+Una llamada manual a `sync()` no requiere alcanzar el mínimo de eventos, aunque sigue respetando las restricciones del estado de sincronización.
+
+## Registrar eventos
+
+```swift
+try await iWolfAnalyticsKIT.shared.track("settings_opened")
+
+try await iWolfAnalyticsKIT.shared.track(
+    "session_started",
+    sessionUUID: UUID(),
+    metadata: [
+        "session_mode": "discreet_mode",
+        "source": "menu_bar"
+    ]
+)
+```
+
+Parámetros de `track`:
+
+| Parámetro | Tipo | Descripción |
+| --- | --- | --- |
+| `eventName` | `String` | Nombre del evento. |
+| `sessionUUID` | `UUID?` | Identificador opcional de sesión. |
+| `metadata` | `[String: String]?` | Metadatos opcionales. |
+
+Cada evento tiene su propio UUID y fecha de creación. `track()` **persiste primero** el evento y después notifica al scheduler mediante una tarea asíncrona: no espera a que termine la petición HTTP. Si el SDK no está configurado, lanza `AnalyticsSDKError.notConfigured`.
+
+Los nombres y metadatos deben ajustarse al contrato de cada aplicación.
+
+## Sincronización
+
+La sincronización automática aplica una política interna y el estado del manager. Valores por defecto del código actual:
+
+| Parámetro | Valor |
+| --- | --- |
+| Tamaño de batch por defecto | 20 eventos |
+| Intervalo normal | 300 segundos (5 minutos) |
+| Umbral para intervalo normal | 3 eventos |
+| Envío forzado de colas pequeñas | 20 minutos |
+| Batch completo | Envío inmediato |
+| Máximo de reintentos por rechazo individual temporal | 4, por defecto |
+
+También es posible solicitar una sincronización manual:
+
+```swift
+try await iWolfAnalyticsKIT.shared.sync()
+```
+
+La sincronización manual no está sujeta a los umbrales de cantidad/tiempo del scheduler, pero **sí** respeta el estado del manager (por ejemplo, backoff o detención por error permanente).
+
+## Ciclo de vida de la aplicación
+
+Cuando la aplicación vuelve a estar activa, se puede solicitar una reevaluación de la cola:
+
+```swift
+await iWolfAnalyticsKIT.shared.applicationDidBecomeActive()
+```
+
+Este método **no** genera un nuevo `app_open`; solo solicita al scheduler que reevalúe los eventos pendientes.
+
+Para suspender y reanudar la sincronización automática:
+
+```swift
+await iWolfAnalyticsKIT.shared.stopAutomaticSync()
+await iWolfAnalyticsKIT.shared.startAutomaticSync()
+```
+
+Detener el scheduler no elimina los eventos. Reiniciarlo tampoco elimina un estado permanente de detención del manager. No se debe depender de una petición HTTP síncrona durante el cierre de la app: los eventos pendientes permanecen en almacenamiento local para un arranque posterior, salvo las excepciones de descarte descritas abajo.
+
+## Persistencia y entrega
+
+- Los eventos se guardan localmente antes de enviarse.
+- La cola usa un archivo JSON en Application Support, bajo el identificador de bundle de la aplicación, en la carpeta `Analytics/events_queue.json` según la implementación inspeccionada.
+- Las peticiones usan `POST /api/v1/events/batch`.
+- El envío es por lotes; las respuestas pueden aceptar o rechazar eventos individuales.
+- La cola persistente permite recuperar eventos tras interrupciones o cierres de la aplicación.
+
+**La entrega no está garantizada**: hay rechazos permanentes, agotamiento de reintentos individuales y errores globales que, por política, pueden vaciar la cola.
+
+## Política de errores — resumen
+
+| Situación | Comportamiento |
+| --- | --- |
+| HTTP 5xx o error de red | Conservar eventos y reintentar con backoff; sin incrementar `retryCount` individual. |
+| HTTP 429 | Reintento global posterior según el estado de sincronización. |
+| HTTP 413 | Reducir tamaño efectivo del batch. |
+| Error global `invalid_app_key` o `application_not_found` | Detener sincronización y vaciar la cola persistente. |
+| Otros errores globales permanentes (p. ej., HTTP 401) | Detener sincronización conservando eventos. |
+| Rechazo individual temporal conocido | Incrementar `retryCount` y reintentar hasta el máximo configurado. |
+| Rechazo individual permanente o desconocido | Eliminar el evento rechazado. |
+| Rechazo individual de configuración/seguridad clasificado como `keep` | Mantener el evento sin incrementar su contador. |
+
+Los errores **globales** de una respuesta HTTP y los rechazos **individuales** de una respuesta válida son rutas distintas. Consulta [`ARCHITECTURE.md`](ARCHITECTURE.md) para las reglas detalladas y las prioridades entre batches concurrentes.
+
+## Identidad y actualizaciones
+
+`InstallationManager.shared` comparte el UUID persistente con Remote Config. `AnalyticsInstallationManager` conserva además `iWolfAnalytics.appVersion` en UserDefaults. En el primer arranque guarda la versión sin emitir `app_update`; si cambia `CFBundleShortVersionString`, encola `app_update` con `old_version` y `new_version`, y confirma la versión después de persistir el evento. Al configurar también se solicita una evaluación de la cola si contiene al menos dos eventos.
+
+## Límites de configuración
+
+| Parámetro | Rango |
+| --- | --- |
+| `batchSize` | 1–40 |
+| `maxRetries` | 0–4 |
+| `maxSimultaneousRequests` | 1–4 (default 2) |
+| `forcedSyncIntervalScheduler` | 300–2400 s |
+| `syncIntervalScheduler` | 5 s hasta la mitad del intervalo forzado |
+| `minEventsToSyncScheduler` | 1 hasta max(batchSize − 1, 1) |
+
+La cola de Analytics no está aislada por URL/app key dentro del mismo bundle. Evita cambiar de entorno con eventos pendientes. No existe una garantía de entrega exactamente una vez ni de ejecución en segundo plano cuando el sistema suspende la app.
+
+## Pruebas
+
+Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para cobertura, contrato HTTP y límites de validación.
