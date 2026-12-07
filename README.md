@@ -47,6 +47,17 @@ Remote Config carga la caché antes de retornar de configure; el fetch inicial s
 - [REMOTE_CONFIG.md](REMOTE_CONFIG.md): valores tipados, feature flags, observación y caché.
 - [ARCHITECTURE.md](ARCHITECTURE.md): diseño interno, contratos, concurrencia, errores y pruebas.
 
+## Principios de diseño
+
+La aplicación es siempre la prioridad. Analytics persiste antes de enviar y recupera fallos con políticas diferenciadas; Remote Config conserva la última configuración válida y ofrece snapshots inmutables para lecturas coherentes. Ambos utilizan actores, coordinación explícita del ciclo de vida e infraestructura compartida sin acoplar sus servicios. Véanse las secciones Reliability & Design Guarantees de las guías para decisiones, edge cases y límites conocidos.
+
+```swift
+let snapshot = await iWolfRemoteConfig.shared.currentSnapshot()
+let enabled = snapshot.value(for: IWRemoteConfigKey(
+    name: "FEATURE_ENABLED", defaultValue: true
+))
+```
+
 ## Estado
 
-Revisión documental: 7 de diciembre de 2026. Último resultado comunicado: **133 tests en verde**. Para ejecutar la suite, abre el paquete en Xcode y utiliza Product → Test (⌘U), o `swift test` con un toolchain y plataforma compatibles. La documentación no implica una nueva ejecución de pruebas ni certificación de producción.
+Revisión documental: 7 de diciembre de 2026. Último resultado comunicado: **144 tests en verde**. Para ejecutar la suite, abre el paquete en Xcode y utiliza Product → Test (⌘U), o `swift test` con un toolchain y plataforma compatibles. La documentación no implica una nueva ejecución de pruebas ni certificación de producción.

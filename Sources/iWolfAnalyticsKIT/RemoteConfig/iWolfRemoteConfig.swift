@@ -111,12 +111,19 @@ public actor iWolfRemoteConfig {
 
     // MARK: - Values
 
+    /// Returns an immutable snapshot of the current remote configuration.
+    public func currentSnapshot() -> IWRemoteConfigSnapshot {
+        IWRemoteConfigSnapshot(
+            version: snapshot?.version ?? 0,
+            values: snapshot?.values ?? [:]
+        )
+    }
+    
     public func value<T: Sendable>(
         for key: IWRemoteConfigKey<T>
     ) -> T {
 
-        snapshot?.values[key.name]?.getValue()
-            ?? key.defaultValue
+        currentSnapshot().value(for: key)
     }
 
     // MARK: - JSON Values
@@ -125,8 +132,7 @@ public actor iWolfRemoteConfig {
         for key: IWRemoteConfigKey<T>
     ) -> T {
 
-        snapshot?.values[key.name]?.decodeJSON()
-            ?? key.defaultValue
+        currentSnapshot().decodeJSON(for: key)
     }
     
     // MARK: - Manual Fetch

@@ -62,6 +62,40 @@ let options = await iWolfRemoteConfig.shared.decodeJSON(for: optionsKey)
 
 JSON admite objetos y arrays, incluyendo valores anidados; no admite un escalar como raíz del parámetro json. Si falla la decodificación del modelo se devuelve su default. Las claves nuevas deben seguir la convención UPPER_SNAKE_CASE del backend; el SDK no aplica esa expresión regular al decodificar.
 
+## Snapshots inmutables y claves tipadas
+
+`currentSnapshot()` captura en una sola entrada al actor una versión y su diccionario de valores. El resultado público `IWRemoteConfigSnapshot` es Sendable, con versión pública y valores privados. No expone ETag, fecha ni formato de almacenamiento. Su inicializador es interno.
+
+```swift
+enum MyAppKey: String, CaseIterable {
+    case minBuild = "MIN_BUILD"
+    case csvExportEnabled = "CSV_EXPORT_ENABLED"
+}
+
+extension IWRemoteConfigKey where T == Int {
+    static var minBuild: Self {
+        .init(name: MyAppKey.minBuild, defaultValue: 1)
+    }
+}
+
+extension IWRemoteConfigKey where T == Bool {
+    static var csvExportEnabled: Self {
+        .init(name: MyAppKey.csvExportEnabled, defaultValue: true)
+    }
+}
+
+let snapshot = await iWolfRemoteConfig.shared.currentSnapshot()
+let minimum = snapshot.value(for: .minBuild)
+let enabled = snapshot.value(for: .csvExportEnabled)
+let version = snapshot.version
+```
+
+El inicializador de IWRemoteConfigKey acepta String o RawRepresentable con RawValue == String. Las extensiones por tipo son una decisión de la aplicación, no un catálogo de claves del SDK. Para JSON se utiliza `snapshot.decodeJSON(for:)` con la misma clave tipada que en el actor.
+
+**Motivo:** dos lecturas independientes con await pueden observar versiones distintas si un fetch termina entre ambas. El snapshot evita esa mezcla: después de capturarlo no hay más suspensiones para leer valores. Una actualización posterior no modifica el snapshot anterior. Swift Dictionary y Data usan semántica de valor y copy-on-write; no se necesita una copia profunda explícita ni una consulta HTTP o de disco por lectura.
+
+El actor delega sus getters al mismo modelo público, de modo que defaults y decodificación no divergen. Sin configuración o sin caché/respuesta se obtiene versión 0 y valores vacíos, no nil. Los defaults pertenecen a la clave y se resuelven al leer. Un snapshot es una vista coherente de un instante, no una suscripción ni una garantía de frescura.
+
 ## Observación de cambios
 
 ```swift
@@ -349,6 +383,106 @@ El enum también declara `invalidURL`. Los errores automáticos no se propagan a
 Ejemplos para MyApp: `MIN_BUILD` (Int, 1), `CSV_EXPORT_ENABLED` y `FEATURE_ENABLED` (Bool, true). Son claves de aplicación, no del SDK. Comparar MIN_BUILD con CFBundleVersion y mantener builds crecientes; publicar el mínimo solo cuando la actualización esté disponible. Aplicar las restricciones también en las acciones/controladores, no únicamente en la UI. Decidir explícitamente qué ocurre con sesiones activas y con el arranque offline.
 
 Remote Config no es una frontera de seguridad ni garantiza desactivación inmediata: puede existir caché antigua, falta de red o suspensión. Las restricciones críticas deben imponerse en el servidor cuando corresponda.
+
+## Reliability & Design Guarantees
+
+| Riesgo | Decisión y motivo |
+| --- | --- |
+| Configuración repetida | Validación de app key y URL; preparación local sin suspensiones antes de publicar configuración. Las siguientes llamadas no sustituyen el entorno. |
+| Fetch simultáneo manual/automático | Se reserva fetchTask antes de esperar; todos los consumidores comparten su resultado o error. No se multiplican peticiones por cada vista. |
+| Stop durante fetch inicial | lifecycleGeneration se reserva antes de lanzar la tarea inicial; se verifica antes y después del fetch para impedir que un arranque antiguo reactive el polling. |
+| Scheduler antiguo finaliza tarde | Generación independiente, cancelación y comprobación de identidad al limpiar tarea. Reset solo si está activo. |
+| Picos de instalaciones | Jitter ±5 % por ciclo RELEASE; DEBUG determinista. No se aplica al fetch inicial ni manual. |
+| HTTP 429 | Retry-After en segundos o fecha HTTP; fallback al intervalo configurado. Bloqueo también para fetch manual; siguiente polling usa el mayor plazo entre intervalo y espera de servidor. |
+| Respuesta inválida | Validar versión, tipos, duplicados y estructura completa antes de sustituir snapshot. Un 304 sin ETag enviado es inválido. |
+| Mezcla de versiones | Snapshot público inmutable, capturado en una única llamada al actor; getters centralizados. |
+| Clave eliminada | Reemplazo completo, no merge. La lectura vuelve al default, nunca recupera una clave de una versión anterior. |
+| Fallo de red o identidad | Mantener última configuración válida; no aplicar stopAndClear de Analytics. |
+| Caché corrupta | Continuar sin caché y permitir fetch; defaults hasta disponer de valores. |
+| Fallo de persistencia | Mantener snapshot válido en memoria, notificar cambios incluso si falla el guardado y reintentar escritura en un 304 posterior mediante needsPersistence. |
+| Entornos mezclados | Archivo de caché identificado por hash de URL base y app key, dentro del bundle. |
+| Cambios durante arranque | Registrar AsyncStream antes de leer snapshot inicial; las notificaciones posteriores quedan disponibles para el consumidor. Replay inicial de valores no vacíos. |
+| Observadores abandonados | Continuaciones identificadas por UUID, eliminación al terminar stream y cancelación de tareas por su propietario. |
+| Parámetros desconocidos | El SDK no conoce nombres de aplicación; el consumidor filtra affectedKeys mediante su enum CaseIterable. Un nuevo nombre con tipo soportado no exige actualizar la app. |
+
+### Patrón centralizado de consumo (Observation)
+
+Alternativa al ejemplo Combine anterior para macOS 14+ e iOS 17+. Es un ejemplo de integración de aplicación, no una nueva clase del SDK. Mantiene una única tarea de observación y una única lectura por actualización; las vistas consumen estado derivado. Para iOS 15–16 conservar el patrón ObservableObject anterior.
+
+```swift
+import Foundation
+import Observation
+import iWolfAnalyticsKIT
+
+@MainActor
+@Observable
+final class RemoteConfigManager {
+    @ObservationIgnored private var observationTask: Task<Void, Never>?
+    @ObservationIgnored private var isConfiguring = false
+    private var hasLoadedInitialConfig = false
+    private(set) var isUpdateRequired = false
+    private(set) var csvExportEnabled = false
+
+    var canExportCSV: Bool {
+        hasLoadedInitialConfig && !isUpdateRequired && csvExportEnabled
+    }
+
+    private var currentBuild: Int {
+        Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion")
+            as? String ?? "") ?? 0
+    }
+
+    deinit { observationTask?.cancel() }
+
+    func configure() async throws {
+        guard !isConfiguring, !hasLoadedInitialConfig else { return }
+        isConfiguring = true
+        defer { isConfiguring = false }
+        try await iWolfRemoteConfig.shared.configure(.init())
+        let stream = await iWolfRemoteConfig.shared.observeChanges()
+        await refreshConfiguration()
+        observationTask = Task { [weak self] in
+            for await changes in stream {
+                guard !Task.isCancelled else { break }
+                await self?.refreshConfiguration(changes: changes)
+            }
+        }
+    }
+
+    private func refreshConfiguration(
+        changes: IWRemoteConfigChanges? = nil
+    ) async {
+        if let changes {
+            let hasRelevantChanges = MyAppKey.allCases.contains {
+                changes.contains($0)
+            }
+            guard hasRelevantChanges else { return }
+        }
+        let snapshot = await iWolfRemoteConfig.shared.currentSnapshot()
+        for key in MyAppKey.allCases {
+            switch key {
+            case .minBuild:
+                isUpdateRequired = currentBuild < snapshot.value(for: .minBuild)
+            case .csvExportEnabled:
+                csvExportEnabled = snapshot.value(for: .csvExportEnabled)
+            }
+        }
+        hasLoadedInitialConfig = true
+    }
+}
+```
+
+El ejemplo utiliza MyAppKey y las extensiones del apartado Snapshots. El propietario SwiftUI conserva el manager con `@State`, lo inyecta con `.environment(manager)` y llama configure desde una tarea capturando errores. La vista usa `@Environment(RemoteConfigManager.self) private var remoteConfigManager` y `.disabled(!remoteConfigManager.canExportCSV)`. Validar también en la acción. No hace falta un observer por vista.
+
+Registrar primero el stream evita una ventana sin suscripción; procesar el bucle secuencialmente evita lanzar tareas independientes que apliquen resultados fuera de orden. El filtro omite notificaciones ajenas, pero la lectura inicial siempre consulta todas las claves. Cada refresh lee el snapshot más reciente, no necesariamente la versión histórica indicada por la notificación. El switch exhaustivo obliga a considerar nuevas claves locales. Las asignaciones no contienen await; no se promete una transacción única de Observation. Una segunda llamada a configure del manager retorna sin esperar la primera.
+
+### Límites y decisiones conscientes
+
+- Readiness local no significa primera respuesta HTTP: sin caché se aplican defaults, incluso si hay una restricción remota todavía no recibida. Para acciones críticas elegir defaults restrictivos o exigir validación de servidor.
+- La versión no es una barrera de seguridad ni un mecanismo antirollback; el cliente acepta snapshots válidos sin exigir incremento de versión. Un tipo de servidor desconocido puede invalidar toda la respuesta, a diferencia de un nombre desconocido con tipo soportado.
+- No hay TTL, push ni garantía de ejecución durante suspensión. El polling y los cambios de flags no son instantáneos. El stream no tiene límite explícito de buffering; consumidores lentos pueden acumular notificaciones.
+- Los errores automáticos se silencian; el fetch manual permite inspeccionarlos. La cancelación de un consumidor no implica cancelar el fetch compartido.
+- La integración centralizada anterior es una propuesta basada en el SDK actual; no se ha compilado como aplicación independiente ni completado su validación de UI y sesiones.
 
 ## Pruebas
 

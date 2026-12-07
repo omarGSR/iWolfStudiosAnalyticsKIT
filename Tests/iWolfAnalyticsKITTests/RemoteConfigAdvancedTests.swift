@@ -158,4 +158,68 @@ struct RemoteConfigAdvancedTests {
         #expect(try storage.load()?.version == 2)
         await rc.stop()
     }
+    @Test func snapshotBeforeConfiguration() async {
+        let f = Fixture()
+        let rc = f.actor()
+        let snapshot = await rc.currentSnapshot()
+        #expect(snapshot.version == 0)
+        #expect(snapshot.value(for: IWRemoteConfigKey(name: "FLAG", defaultValue: true)))
+    }
+
+    @Test func snapshotFromCache() async throws {
+        let f = Fixture()
+        let storage = try RemoteConfigStorage(baseURL: f.url, appKey: "test", directoryURL: f.directory)
+        try storage.save(RemoteConfigSnapshot(version: 3, eTag: "cached", values: ["FLAG": .boolean(true)], fetchedAt: Date()))
+        f.respond(304)
+        let rc = f.actor()
+        try await f.configure(rc)
+        try await rc.fetch()
+        let snapshot = await rc.currentSnapshot()
+        #expect(snapshot.version == 3)
+        #expect(snapshot.value(for: IWRemoteConfigKey(name: "FLAG", defaultValue: false)))
+    }
+
+    @Test func snapshotsRemainImmutableAcrossVersions() async throws {
+        let f = Fixture()
+        let flag = IWRemoteConfigKey(name: "FLAG", defaultValue: false)
+        let count = IWRemoteConfigKey(name: "COUNT", defaultValue: 0)
+        f.respond(200, json: #"{"data":{"version":1,"config":[{"key":"FLAG","type":"boolean","value":true},{"key":"COUNT","type":"integer","value":10}]}}"#, headers: ["ETag": "one"])
+        let rc = f.actor()
+        try await f.configure(rc)
+        try await rc.fetch()
+        let first = await rc.currentSnapshot()
+        f.respond(200, json: #"{"data":{"version":2,"config":[{"key":"FLAG","type":"boolean","value":false},{"key":"COUNT","type":"integer","value":20}]}}"#, headers: ["ETag": "two"])
+        try await rc.fetch()
+        let second = await rc.currentSnapshot()
+        #expect(first.version == 1)
+        #expect(first.value(for: flag))
+        #expect(first.value(for: count) == 10)
+        #expect(second.version == 2)
+        #expect(!second.value(for: flag))
+        #expect(second.value(for: count) == 20)
+        f.respond(200, json: #"{"data":{"version":3,"config":[]}}"#)
+        try await rc.fetch()
+        let third = await rc.currentSnapshot()
+        #expect(third.version == 3)
+        #expect(third.value(for: count) == 0)
+        #expect(first.value(for: count) == 10)
+        #expect(second.value(for: count) == 20)
+    }
+
+    @Test func snapshotAndActorGettersAgree() async throws {
+        let f = Fixture()
+        f.respond(200, json: #"{"data":{"version":1,"config":[{"key":"FLAG","type":"boolean","value":true},{"key":"SETTINGS","type":"json","value":{"limit":8}}]}}"#)
+        let rc = f.actor()
+        try await f.configure(rc)
+        try await rc.fetch()
+        let snapshot = await rc.currentSnapshot()
+        let flag = IWRemoteConfigKey(name: "FLAG", defaultValue: false)
+        let missing = IWRemoteConfigKey(name: "MISSING", defaultValue: 3)
+        let settings = IWRemoteConfigKey(name: "SETTINGS", defaultValue: ["limit": 0])
+        #expect(snapshot.value(for: flag))
+        #expect(snapshot.decodeJSON(for: settings) == ["limit": 8])
+        #expect(await rc.value(for: flag) == snapshot.value(for: flag))
+        #expect(await rc.value(for: missing) == snapshot.value(for: missing))
+        #expect(await rc.decodeJSON(for: settings) == snapshot.decodeJSON(for: settings))
+    }
 }

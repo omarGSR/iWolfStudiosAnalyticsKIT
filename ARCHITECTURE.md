@@ -4,6 +4,24 @@
 
 Revisión del código del 7 de diciembre de 2026. Un único producto y target Swift Package contiene dos servicios independientes: Analytics y Remote Config. Comparten infraestructura de red, identidad y resolución de directorios, pero no configuración, cola ni scheduler.
 
+### Filosofía y modelo de concurrencia
+
+La aplicación es siempre la prioridad. El SDK debe aportar funcionalidades, nunca convertirse en un problema para quien las consume. Se favorecen persistencia local, recuperación controlada, APIs tipadas y separación de responsabilidades sobre dependencias de red en la UI.
+
+Los actores aíslan estado mutable, pero un await permite reentrancia. Por eso se utilizan tareas compartidas, guardas antes de suspender, generaciones de ciclo de vida, reservas de UUID y snapshots inmutables según el servicio. Sendable permite transferir valores entre dominios de aislamiento; no sustituye la validación de invariantes ni demuestra ausencia de carreras lógicas. Los detalles y límites se documentan en las secciones Reliability & Design Guarantees de [ANALYTICS.md](ANALYTICS.md) y [REMOTE_CONFIG.md](REMOTE_CONFIG.md).
+
+| Decisión | Analytics | Remote Config |
+| --- | --- | --- |
+| Trabajo concurrente | Batches acotados, un ciclo activo | Un fetch compartido |
+| Persistencia | Confirmar memoria tras disco | Snapshot válido en memoria incluso si falla disco |
+| Recuperación | Backoff global y reintentos individuales | Polling y Retry-After |
+| Jitter | No | RELEASE ±5 % |
+| Identidad inválida | StopAndClear para dos códigos globales | Conservar caché |
+| Coherencia | Mutaciones por UUID y validación de respuesta | Reemplazo completo y snapshot público inmutable |
+| Observación | Notificación interna al scheduler | AsyncStream y adaptador Combine opcional |
+
+El Core compartido evita duplicar transporte e identidad sin acoplar los ciclos de vida. La suite personalizada de UserDefaults puede caer en standard si no se resuelve; no garantiza aislamiento estricto entre suites. La cola de Analytics no se separa por entorno, a diferencia de la caché RC.
+
 ## 2. Componentes de Analytics
 
 | Componente | Responsabilidad |
@@ -29,7 +47,7 @@ Revisión del código del 7 de diciembre de 2026. Un único producto y target Sw
 ## 3. Flujo de datos
 
 ```text
-Aplicación (AwakeNest / iOS)
+Aplicación (MyApp / iOS o macOS)
         │
         ├── configure(configuration)
         │       ├── crea dependencias
@@ -206,6 +224,7 @@ El UUID usa la clave histórica `iWolfAnalytics.installationUUID`. Analytics con
 | `RemoteConfigSnapshot` / `RemoteConfigStorage` | Snapshot completo y caché atómica por entorno y app key. |
 | `RemoteConfigScheduler` | Polling, jitter, reset y cancelación. |
 | `IWRemoteConfigKey` / `IWRemoteConfigChanges` | Lectura tipada con default y diferencias entre snapshots. |
+| `IWRemoteConfigSnapshot` | Vista pública inmutable y Sendable; versión y lecturas tipadas coherentes, sin detalles de persistencia. |
 | `IWRemoteConfigObserver` | Adaptador Combine en MainActor. |
 
 ```text
@@ -226,13 +245,16 @@ El almacenamiento usa `snapshot_<SHA256>.json`, con hash de URL base sin barras 
 
 El scheduler aplica ±5 % en RELEASE, no en DEBUG. El intervalo periódico se limita al rango de configuración; Retry-After puede extenderlo. El actor bloquea también los fetches manuales durante el plazo de rate limit. Los errores automáticos se silencian y se vuelve a intentar en el ciclo siguiente; no se aplica la política stopAndClear de Analytics. Véase [REMOTE_CONFIG.md](REMOTE_CONFIG.md) para contrato y uso.
 
+`currentSnapshot()` captura versión y valores en una sola operación aislada; los getters del actor delegan en ese modelo. La suscripción previa a la lectura inicial resuelve la ventana de arranque del consumidor, mientras que el snapshot resuelve la mezcla de versiones entre lecturas. Son protecciones distintas.
+
 ## 13. Pruebas y límites
 
-Última ejecución comunicada por el desarrollador: **133 tests correctos**. No se ha ejecutado de nuevo la suite para esta revisión documental. El paquete utiliza Swift Testing y mocks URLProtocol, directorios temporales e inyección interna de dependencias.
+Última ejecución comunicada por el desarrollador: **144 tests correctos**. No se ha ejecutado de nuevo la suite para esta revisión documental. El paquete utiliza Swift Testing y mocks URLProtocol, directorios temporales e inyección interna de dependencias.
 
 - Analytics: configuración concurrente, cola, serialización, errores, selección y envío concurrente, scheduler, instalación y ciclo de vida.
 - `RemoteConfigTests`: jitter parametrizado, límites, Retry-After, cambios, almacenamiento, scheduler, defaults y enteros inválidos.
 - `RemoteConfigAdvancedTests`: HTTP 200/304/429/500, snapshot inválido, caché ante fallo, replay/eliminación y reintento de persistencia.
+- `IWRemoteConfigSnapshotTests`: snapshot vacío, tipos, defaults, JSON y claves RawRepresentable. Los tests avanzados incluyen caché, inmutabilidad entre versiones y equivalencia con getters del actor.
 - `RemoteConfigConcurrencyTests`: fetch compartido parametrizado por status, stop durante fetch inicial y restart, múltiples observadores y cancelación.
 
-La suite verde no constituye una auditoría de carreras. Queda por verificar específicamente el reset temporal tras fetch manual y la seguridad de los mocks bajo cancelación. No hay un test específico de activación del jitter por configuración de build. La integración local de Remote Config con AwakeNest se ha probado durante el desarrollo; faltan validaciones de publicación, sandbox, suspensión/reanudación y entorno real de producción. No se ha auditado privacidad ni retención del backend.
+La suite verde no constituye una auditoría de carreras. Queda por verificar específicamente el reset temporal tras fetch manual y la seguridad de los mocks bajo cancelación. No hay un test específico de activación del jitter por configuración de build. La integración local de Remote Config con una aplicación consumidora se ha probado durante el desarrollo; faltan validaciones de publicación, sandbox, suspensión/reanudación y entorno real de producción. No se ha auditado privacidad ni retención del backend.

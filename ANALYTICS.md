@@ -160,6 +160,35 @@ Los errores **globales** de una respuesta HTTP y los rechazos **individuales** d
 
 La cola de Analytics no está aislada por URL/app key dentro del mismo bundle. Evita cambiar de entorno con eventos pendientes. No existe una garantía de entrega exactamente una vez ni de ejecución en segundo plano cuando el sistema suspende la app.
 
+## Reliability & Design Guarantees
+
+La aplicación es la prioridad: registrar un evento no debe obligar a esperar una petición de red. El SDK separa la aceptación local, la entrega y la política de recuperación. Las siguientes garantías describen el diseño actual, no una promesa de ausencia de fallos.
+
+| Riesgo | Decisión y motivo |
+| --- | --- |
+| Dos inicializaciones simultáneas | `configurationTask` comparte la inicialización; evita crear dos colas/schedulers y duplicar `app_open` en una inicialización exitosa. Se limpia al finalizar o fallar. |
+| Reentrancia durante un envío | `isSyncing` se establece antes del primer await y se libera con defer. Una segunda llamada a sync retorna sin iniciar otro ciclo; no espera necesariamente al primero. |
+| Duplicados dentro del ciclo | `inFlightIDs`, `activeBatchCount`, selección FIFO con exclusión de UUID y `attemptedIDs` evitan reservar de nuevo eventos en vuelo o ya intentados en ese ciclo. |
+| Saturación de red | TaskGroup con concurrencia acotada (2 por defecto, máximo 4); se repone capacidad al recibir respuestas, no se lanza toda la cola simultáneamente. |
+| Eventos añadidos durante HTTP | La cola es un actor; las mutaciones se aplican por UUID al estado vigente, no reemplazando la cola con una copia tomada antes del envío. |
+| Escritura fallida | Se prepara el nuevo estado, se persiste atómicamente y solo entonces se confirma en memoria. Una respuesta aceptada seguida de fallo de disco puede ocasionar reenvío. |
+| Respuesta incoherente | Se validan todos los índices y UUID de rechazos y su unicidad antes de modificar la cola. Una respuesta inválida conserva el batch y activa recuperación global. |
+| Fallos concurrentes | Se dejan de lanzar batches al observar el primer error global; se drenan los ya enviados y se aplica la mayor prioridad: stopAndClear > stop > reduceBatchSize > retry. Un éxito tardío no borra el error. |
+| Reintentos agresivos | Backoff global 30, 60, 120, 240, 480, 900 s (máximo 15 min); cooldown si no disminuye la cola. Un fallo de red no consume reintentos individuales. |
+| Batch demasiado grande | Reducir a la mitad el tamaño efectivo, mínimo 1, y esperar 30 s; no descartar eventos solo por HTTP 413. |
+| Stop/restart durante await | Generaciones del scheduler y validación tras suspensiones; `needsEvaluation` agrupa solicitudes sin recursión y una evaluación antigua no limpia la nueva. |
+| Identidad rechazada | Detener antes de intentar vaciar la cola para invalid_app_key/application_not_found. Si falla el vaciado, conservar los datos restantes y mantener la detención. |
+
+### Límites y decisiones conscientes
+
+- El cliente HTTP captura Retry-After, pero el manager de Analytics no lo aplica: HTTP 429 utiliza el backoff global. No hay jitter en Analytics.
+- Detener el scheduler no equivale a cancelar todas las solicitudes en vuelo ni a restablecer un manager detenido. El método interno resume no forma parte de la API pública.
+- Una inicialización que falla después de persistir app_open puede dejar ese evento en cola; un nuevo intento puede añadir otro. No se promete una transacción de arranque completa.
+- Una cola ilegible puede impedir configurar Analytics; a diferencia de Remote Config no se descarta automáticamente. No hay cuota de disco o política de expiración de cola documentada en el código actual.
+- La deduplicación local no garantiza entrega exactamente una vez: un servidor puede aceptar una petición cuya respuesta se pierde. La idempotencia final depende del backend.
+- Capturar los errores de configure/track en la capa de aplicación; no usar try! para operaciones de almacenamiento. La persistencia local síncrona dentro del actor tiene coste de I/O y serialización.
+- La protección de reservas se basa en el flujo de producción serializado por sync; no se ofrece reserveBatches como API pública concurrente independiente.
+
 ## Pruebas
 
 Consulta [ARCHITECTURE.md](ARCHITECTURE.md) para cobertura, contrato HTTP y límites de validación.
