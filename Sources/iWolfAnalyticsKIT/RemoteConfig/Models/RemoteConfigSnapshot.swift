@@ -15,3 +15,31 @@ struct RemoteConfigSnapshot: Codable, Sendable, Equatable {
     let values: [String: RemoteConfigValue]
     let fetchedAt: Date
 }
+
+// MARK: - Changes
+
+extension RemoteConfigSnapshot {
+
+    func changes(
+        from previousSnapshot: RemoteConfigSnapshot?
+    ) -> IWRemoteConfigChanges {
+
+        let previousValues = previousSnapshot?.values ?? [:]
+
+        let updated = Set(
+            values.keys.filter { key in
+                previousValues[key] != values[key]
+            }
+        )
+
+        let deleted = Set(previousValues.keys)
+            .subtracting(values.keys)
+
+        return IWRemoteConfigChanges(
+            previousVersion: previousSnapshot?.version ?? 0,
+            version: version,
+            updated: updated,
+            deleted: deleted
+        )
+    }
+}

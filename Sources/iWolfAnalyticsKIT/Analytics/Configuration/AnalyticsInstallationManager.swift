@@ -7,45 +7,36 @@
 
 import Foundation
 
-/// Manages the persistent installation identifier.
+/// Manages installation identity and application version tracking.
 public actor AnalyticsInstallationManager {
 
     private let defaults: UserDefaults
-    private let key = "iWolfAnalytics.installationUUID"
+    private let installationManager: InstallationManager
+
     private let appVersion = "iWolfAnalytics.appVersion"
 
-    private var cachedUUID: UUID?
-
     public init(suiteName: String? = nil) {
-        if let suiteName {
-            self.defaults = UserDefaults(suiteName: suiteName)!
+
+        self.defaults = UserDefaults.resolve(suiteName: suiteName)
+
+        self.installationManager = if let suiteName {
+            InstallationManager(suiteName: suiteName)
         } else {
-            self.defaults = .standard
+            .shared
         }
     }
+
+    // MARK: - Installation
 
     /// Returns the persistent UUID for this installation.
-    public func installationUUID() -> UUID {
-
-        if let cachedUUID {
-            return cachedUUID
-        }
-
-        if let storedValue = defaults.string(forKey: key),
-           let uuid = UUID(uuidString: storedValue) {
-            cachedUUID = uuid
-            return uuid
-        }
-
-        let uuid = UUID()
-
-        defaults.set(uuid.uuidString, forKey: key)
-        cachedUUID = uuid
-
-        return uuid
+    public func installationUUID() async -> UUID {
+        await installationManager.installationUUID()
     }
-    
+
+    // MARK: - App Version
+
     public func needsAppUpdate() -> AnalyticsEvent? {
+
         guard let currentVersion = Bundle.main.object(
             forInfoDictionaryKey: "CFBundleShortVersionString"
         ) as? String, !currentVersion.isEmpty else {
@@ -70,8 +61,9 @@ public actor AnalyticsInstallationManager {
             ]
         )
     }
-    
+
     public func confirmAppVersion() {
+
         guard let currentVersion = Bundle.main.object(
             forInfoDictionaryKey: "CFBundleShortVersionString"
         ) as? String, !currentVersion.isEmpty else {

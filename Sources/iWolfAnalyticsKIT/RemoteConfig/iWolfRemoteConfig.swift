@@ -17,14 +17,26 @@ public actor iWolfRemoteConfig {
     private var storage: RemoteConfigStorage?
     private var scheduler: RemoteConfigScheduler?
     private var snapshot: RemoteConfigSnapshot?
+    
+    private let installationManager = InstallationManager.shared
+    
+    private var fetchTask: Task<Void, Error>?
+    
+    private var retryAfterDate: Date?
+    private var isSyncEnabled = false
+    private var lifecycleGeneration: UInt64 = 0
+    
+    private var observers: [
+        UUID: AsyncStream<IWRemoteConfigChanges>.Continuation
+    ] = [:]
 
     private init() {}
 
     // MARK: - Configuration
 
-    public func configure(
+    public func configure (
         _ configuration: IWRemoteConfigConfiguration
-    ) throws {
+    ) async throws {
 
         guard self.configuration == nil else {
             return
@@ -39,7 +51,16 @@ public actor iWolfRemoteConfig {
             appKey: configuration.appKey
         )
 
-        self.snapshot = try? storage.load()
+        //self.snapshot = try? storage.load()
+        do {
+            self.snapshot = try storage.load()
+
+            print("[RC][Cache] Loaded snapshot: \(String(describing: snapshot))")
+
+        } catch {
+            print("[RC][Cache] Load error: \(error)")
+        }
+        
         self.storage = storage
 
         self.apiClient = RemoteConfigAPIClient(
@@ -51,6 +72,14 @@ public actor iWolfRemoteConfig {
         )
 
         self.configuration = configuration
+        
+        if let snapshot {
+            notifyObservers(snapshot.changes(from: nil))
+        }
+        
+        Task {
+            await self.start()
+        }
     }
 
     public var isConfigured: Bool {
@@ -75,5 +104,210 @@ public actor iWolfRemoteConfig {
 
         snapshot?.values[key.name]?.decodeJSON()
             ?? key.defaultValue
+    }
+    
+    // MARK: - Manual Fetch
+
+    public func fetch() async throws {
+
+        do {
+            try await fetchIfNeeded()
+        } catch {
+            await resetScheduler()
+            throw error
+        }
+
+        await resetScheduler()
+    }
+    
+    private func fetchIfNeeded() async throws {
+
+        if let fetchTask {
+            return try await fetchTask.value
+        }
+
+        if let remaining = remainingRetryAfter {
+            throw IWRemoteConfigError.rateLimited(
+                retryAfter: remaining
+            )
+        }
+
+        let task = Task {
+            defer {
+                self.fetchTask = nil
+            }
+
+            do {
+                try await performFetch()
+                retryAfterDate = nil
+
+            } catch let error as IWRemoteConfigError {
+
+                if case .rateLimited(let retryAfter) = error {
+
+                    let delay = retryAfter
+                        ?? configuration?.fetchInterval
+                        ?? IWRemoteConfigLimits.defaultFetchInterval
+
+                    retryAfterDate = Date().addingTimeInterval(delay)
+                }
+
+                throw error
+            }
+        }
+
+        self.fetchTask = task
+
+        try await task.value
+    }
+    
+    // MARK: - Retry Policy
+
+    private var remainingRetryAfter: TimeInterval? {
+
+        guard let retryAfterDate else {
+            return nil
+        }
+
+        let remaining = retryAfterDate.timeIntervalSinceNow
+
+        return remaining > 0 ? remaining : nil
+    }
+    
+    private func performFetch() async throws {
+
+        guard let configuration,
+              let apiClient,
+              let storage else {
+            throw IWRemoteConfigError.notConfigured
+        }
+
+        let installationUUID = await installationManager
+            .installationUUID()
+
+        let result = try await apiClient.fetch(
+            appKey: configuration.appKey,
+            installationUUID: installationUUID.uuidString,
+            eTag: snapshot?.eTag
+        )
+
+        switch result {
+
+        case .updated(let newSnapshot):
+
+            let changes = newSnapshot.changes(from: snapshot)
+
+            snapshot = newSnapshot
+
+            defer {
+                notifyObservers(changes)
+            }
+
+            try storage.save(newSnapshot)
+
+        case .notModified:
+            break
+        }
+    }
+    
+    // MARK: - Scheduler
+
+    public func start() async {
+
+        guard let scheduler, !isSyncEnabled else {
+            return
+        }
+
+        isSyncEnabled = true
+        lifecycleGeneration &+= 1
+
+        let generation = lifecycleGeneration
+
+        // Perform the initial fetch.
+        _ = try? await fetchIfNeeded()
+
+        guard isSyncEnabled,
+              lifecycleGeneration == generation else {
+            return
+        }
+
+        await scheduler.start(
+            retryAfter: remainingRetryAfter
+        ) { [weak self] in
+            await self?.automaticFetch()
+        }
+    }
+
+    public func stop() async {
+
+        isSyncEnabled = false
+        lifecycleGeneration &+= 1
+
+        await scheduler?.stop()
+    }
+
+    private func resetScheduler() async {
+
+        guard isSyncEnabled else {
+            return
+        }
+
+        await scheduler?.reset(
+            retryAfter: remainingRetryAfter
+        )
+    }
+
+    private func automaticFetch() async -> TimeInterval? {
+
+        guard isSyncEnabled else {
+            return nil
+        }
+
+        _ = try? await fetchIfNeeded()
+
+        return remainingRetryAfter
+    }
+    
+    // MARK: - Observation
+
+    public func observeChanges() -> AsyncStream<IWRemoteConfigChanges> {
+
+        let observerID = UUID()
+
+        return AsyncStream { continuation in
+
+            observers[observerID] = continuation
+
+            continuation.onTermination = { [weak self] _ in
+                Task {
+                    await self?.removeObserver(observerID)
+                }
+            }
+            
+            // Emit the current snapshot to the new observer.
+            if let snapshot {
+
+                let changes = snapshot.changes(from: nil)
+
+                if !changes.isEmpty {
+                    continuation.yield(changes)
+                }
+            }
+        }
+    }
+
+    private func removeObserver(_ observerID: UUID) {
+        observers.removeValue(forKey: observerID)
+    }
+
+    private func notifyObservers(_ changes: IWRemoteConfigChanges) {
+
+        guard !changes.isEmpty else {
+            return
+        }
+
+        for continuation in observers.values {
+            continuation.yield(changes)
+        }
     }
 }
