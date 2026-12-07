@@ -135,6 +135,42 @@ public actor iWolfRemoteConfig {
         currentSnapshot().decodeJSON(for: key)
     }
     
+    /// Resolves the configuration update for the consumer's known keys.
+    ///
+    /// Returns a consistent snapshot and the keys that need to be applied.
+    /// Falls back to a full update when version continuity cannot be guaranteed.
+    /// Returns nil when no relevant update is required.
+    public func resolveUpdate<Key: RawRepresentable & Sendable>(
+        keys: [Key],
+        changes: IWRemoteConfigChanges?,
+        lastAppliedVersion: Int?
+    ) -> (snapshot: IWRemoteConfigSnapshot, keys: [Key])?
+    where Key.RawValue == String {
+
+        let snapshot = currentSnapshot()
+
+        guard snapshot.version != lastAppliedVersion else {
+            return nil
+        }
+
+        if let changes,
+           changes.previousVersion == lastAppliedVersion,
+           changes.version == snapshot.version {
+
+            let affectedKeys = keys.filter {
+                changes.contains($0)
+            }
+
+            guard !affectedKeys.isEmpty else {
+                return nil
+            }
+
+            return (snapshot, affectedKeys)
+        }
+
+        return (snapshot, keys)
+    }
+    
     // MARK: - Manual Fetch
 
     public func fetch() async throws {
