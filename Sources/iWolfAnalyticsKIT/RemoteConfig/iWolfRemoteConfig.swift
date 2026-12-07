@@ -18,7 +18,10 @@ public actor iWolfRemoteConfig {
     private var scheduler: RemoteConfigScheduler?
     private var snapshot: RemoteConfigSnapshot?
     
-    private let installationManager = InstallationManager.shared
+    private let installationManager: InstallationManager
+    private let cacheDirectory: URL?
+    private let makeClient: @Sendable (URL) -> RemoteConfigAPIClient
+    private var needsPersistence = false
     
     private var fetchTask: Task<Void, Error>?
     
@@ -30,7 +33,15 @@ public actor iWolfRemoteConfig {
         UUID: AsyncStream<IWRemoteConfigChanges>.Continuation
     ] = [:]
 
-    private init() {}
+    init(
+        installationManager: InstallationManager = .shared,
+        cacheDirectory: URL? = nil,
+        makeClient: @escaping @Sendable (URL) -> RemoteConfigAPIClient = { RemoteConfigAPIClient(baseURL: $0) }
+    ) {
+        self.installationManager = installationManager
+        self.cacheDirectory = cacheDirectory
+        self.makeClient = makeClient
+    }
 
     // MARK: - Configuration
 
@@ -42,33 +53,34 @@ public actor iWolfRemoteConfig {
             return
         }
 
-        guard !configuration.appKey.isEmpty else {
+        guard !configuration.appKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let host = configuration.baseURL.host, !host.isEmpty,
+              ["http", "https"].contains(configuration.baseURL.scheme?.lowercased() ?? "") else {
             throw IWRemoteConfigError.invalidConfiguration
         }
 
         let storage = try RemoteConfigStorage(
             baseURL: configuration.baseURL,
-            appKey: configuration.appKey
+            appKey: configuration.appKey,
+            directoryURL: cacheDirectory
         )
 
-        //self.snapshot = try? storage.load()
         do {
             self.snapshot = try storage.load()
 
-            print("[RC][Cache] Loaded snapshot: \(String(describing: snapshot))")
 
         } catch {
-            print("[RC][Cache] Load error: \(error)")
+            // A corrupt or unreadable cache must not prevent a network fetch.
+            self.snapshot = nil
         }
         
         self.storage = storage
 
-        self.apiClient = RemoteConfigAPIClient(
-            baseURL: configuration.baseURL
-        )
+        self.apiClient = makeClient(configuration.baseURL)
 
         self.scheduler = RemoteConfigScheduler(
-            fetchInterval: configuration.fetchInterval
+            fetchInterval: configuration.fetchInterval,
+            jitterEnabled: configuration.jitterEnabled
         )
 
         self.configuration = configuration
@@ -77,8 +89,12 @@ public actor iWolfRemoteConfig {
             notifyObservers(snapshot.changes(from: nil))
         }
         
+        // Reserve the lifecycle before launching the initial fetch.
+        isSyncEnabled = true
+        lifecycleGeneration &+= 1
+        let generation = lifecycleGeneration
         Task {
-            await self.start()
+            await self.beginSync(generation: generation)
         }
     }
 
@@ -203,10 +219,15 @@ public actor iWolfRemoteConfig {
                 notifyObservers(changes)
             }
 
+            needsPersistence = true
             try storage.save(newSnapshot)
+            needsPersistence = false
 
         case .notModified:
-            break
+            if needsPersistence, let snapshot {
+                try storage.save(snapshot)
+                needsPersistence = false
+            }
         }
     }
     
@@ -214,14 +235,18 @@ public actor iWolfRemoteConfig {
 
     public func start() async {
 
-        guard let scheduler, !isSyncEnabled else {
+        guard scheduler != nil, !isSyncEnabled else {
             return
         }
 
         isSyncEnabled = true
         lifecycleGeneration &+= 1
 
-        let generation = lifecycleGeneration
+        await beginSync(generation: lifecycleGeneration)
+    }
+
+    private func beginSync(generation: UInt64) async {
+        guard let scheduler, isSyncEnabled, lifecycleGeneration == generation else { return }
 
         // Perform the initial fetch.
         _ = try? await fetchIfNeeded()
@@ -234,7 +259,7 @@ public actor iWolfRemoteConfig {
         await scheduler.start(
             retryAfter: remainingRetryAfter
         ) { [weak self] in
-            await self?.automaticFetch()
+            await self?.automaticFetch(generation: generation)
         }
     }
 
@@ -257,9 +282,9 @@ public actor iWolfRemoteConfig {
         )
     }
 
-    private func automaticFetch() async -> TimeInterval? {
+    private func automaticFetch(generation: UInt64) async -> TimeInterval? {
 
-        guard isSyncEnabled else {
+        guard isSyncEnabled, lifecycleGeneration == generation else {
             return nil
         }
 

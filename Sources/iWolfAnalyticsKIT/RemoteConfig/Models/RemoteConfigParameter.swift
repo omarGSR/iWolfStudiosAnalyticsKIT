@@ -45,9 +45,11 @@ struct RemoteConfigParameter: Decodable, Sendable {
             )
 
         case .integer:
-            value = .integer(
-                try container.decode(Int.self, forKey: .value)
-            )
+            let integer = try container.decode(Int.self, forKey: .value)
+            guard (-9_007_199_254_740_991...9_007_199_254_740_991).contains(integer) else {
+                throw DecodingError.dataCorruptedError(forKey: .value, in: container, debugDescription: "Integer exceeds the supported safe range.")
+            }
+            value = .integer(integer)
 
         case .double:
             value = .double(

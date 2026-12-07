@@ -512,8 +512,7 @@ struct AnalyticsSyncSchedulerTests {
 
 // MARK: - Mock HTTP Server
 
-private final class SchedulerMockURLProtocol: URLProtocol,
-                                                @unchecked Sendable {
+private final class SchedulerMockURLProtocol: URLProtocol {
 
     enum Mode: Sendable {
         case accepted
@@ -624,8 +623,10 @@ private final class SchedulerMockURLProtocol: URLProtocol,
             )
         }
 
-        let deliver: @Sendable () -> Void = { [weak self] in
-            self?.deliver(mode: mode)
+        let reference = WeakReference(self)
+
+        let deliver: @Sendable () -> Void = {
+            reference.value?.deliver(mode: mode)
         }
 
         if delay < 0 {
@@ -639,6 +640,18 @@ private final class SchedulerMockURLProtocol: URLProtocol,
             )
         } else {
             deliver()
+        }
+    }
+    
+    private final class WeakReference: @unchecked Sendable {
+        private weak var reference: SchedulerMockURLProtocol?
+
+        init(_ reference: SchedulerMockURLProtocol) {
+            self.reference = reference
+        }
+
+        var value: SchedulerMockURLProtocol? {
+            reference
         }
     }
 

@@ -13,6 +13,15 @@ public struct IWRemoteConfigConfiguration: Sendable {
     public let baseURL: URL
     public let appKey: String
     public let fetchInterval: TimeInterval
+    
+    /// Jitter is disabled in debug builds to ensure predictable fetch intervals.
+    var jitterEnabled: Bool {
+#if DEBUG
+        return false
+#else
+        return true
+#endif
+    }
 
     /// Creates a remote configuration with customizable
     /// API settings and automatic fetch interval.

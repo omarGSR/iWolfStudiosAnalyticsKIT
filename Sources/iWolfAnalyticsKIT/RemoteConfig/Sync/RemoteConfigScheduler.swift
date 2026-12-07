@@ -13,13 +13,15 @@ actor RemoteConfigScheduler {
     typealias FetchOperation = @Sendable () async -> TimeInterval?
 
     private let fetchInterval: TimeInterval
+    private let jitterEnabled: Bool
 
     private var operation: FetchOperation?
     private var task: Task<Void, Never>?
     private var generation: UInt64 = 0
 
-    init(fetchInterval: TimeInterval) {
+    init(fetchInterval: TimeInterval, jitterEnabled: Bool = false) {
         self.fetchInterval = fetchInterval
+        self.jitterEnabled = jitterEnabled
     }
 
     var isRunning: Bool {
@@ -73,10 +75,12 @@ actor RemoteConfigScheduler {
 
         let currentGeneration = generation
         let interval = fetchInterval
+        let jitter = jitterEnabled
 
         let initialDelay = Self.resolveDelay(
             interval: interval,
-            retryAfter: retryAfter
+            retryAfter: retryAfter,
+            jitterEnabled: jitter
         )
 
         task = Task { [weak self] in
@@ -107,7 +111,8 @@ actor RemoteConfigScheduler {
 
                 nextInterval = Self.resolveDelay(
                     interval: interval,
-                    retryAfter: retryAfter
+                    retryAfter: retryAfter,
+                    jitterEnabled: jitter
                 )
             }
 
@@ -127,15 +132,22 @@ actor RemoteConfigScheduler {
         operation = nil
     }
 
-    private static func resolveDelay(
+    static func resolveDelay(
         interval: TimeInterval,
-        retryAfter: TimeInterval?
+        retryAfter: TimeInterval?,
+        jitterEnabled: Bool = false,
+        randomFactor: Double = Double.random(in: -0.05...0.05)
     ) -> TimeInterval {
 
-        let delay = max(
-            interval,
-            retryAfter ?? interval
-        )
+        let base = interval.isFinite && interval > 0
+            ? interval : IWRemoteConfigLimits.defaultFetchInterval
+        let factor = randomFactor.isFinite ? min(0.05, max(-0.05, randomFactor)) : 0
+        let periodic = jitterEnabled
+            ? min(IWRemoteConfigLimits.maxFetchInterval,
+                  max(IWRemoteConfigLimits.minFetchInterval, base * (1 + factor)))
+            : base
+        let retry = retryAfter.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil } ?? 0
+        let delay = max(periodic, retry)
 
         guard delay.isFinite, delay > 0 else {
             return IWRemoteConfigLimits.defaultFetchInterval
