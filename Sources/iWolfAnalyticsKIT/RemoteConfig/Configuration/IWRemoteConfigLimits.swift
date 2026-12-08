@@ -13,10 +13,10 @@ public enum IWRemoteConfigLimits {
 #if DEBUG
     public static let minFetchInterval: TimeInterval = 60 * 1 // 1 min
 #else
-    public static let minFetchInterval: TimeInterval = 60 * 5 // 5 min
+    public static let minFetchInterval: TimeInterval = 60 * 10 // 10 min
 #endif
     
-    public static let defaultFetchInterval: TimeInterval = 60 * 40  // 40 min
+    public static let defaultFetchInterval: TimeInterval = 60 * 45  // 45 min
     
     public static let maxFetchInterval: TimeInterval = 3600 * 3 // 3h
 }
