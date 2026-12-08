@@ -175,6 +175,22 @@ public actor iWolfAnalyticsKIT {
         await syncManager.sync()
     }
 
+    /// Attempts to send pending events immediately, or waits for an ongoing
+    /// synchronization cycle. Respects global backoff and error policies.
+    /// Completion does not guarantee an empty queue or successful delivery.
+    /// The caller is responsible for any application termination deadline.
+    public func flush() async throws {
+        if let configurationTask {
+            try await configurationTask.value
+        }
+
+        guard let syncManager else {
+            throw AnalyticsSDKError.notConfigured
+        }
+
+        await syncManager.flush()
+    }
+
     // MARK: - Application Lifecycle
 
     /// Re-evaluates pending events when the app becomes active.

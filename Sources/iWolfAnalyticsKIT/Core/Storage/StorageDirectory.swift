@@ -41,6 +41,8 @@ enum StorageDirectory: String, Sendable {
                     isDirectory: true
                 )
         }
+        
+        print(directory)
 
         try FileManager.default.createDirectory(
             at: directory,

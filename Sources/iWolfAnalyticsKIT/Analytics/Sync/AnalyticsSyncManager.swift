@@ -20,6 +20,7 @@ actor AnalyticsSyncManager {
     // MARK: - State
 
     private var isSyncing = false
+    private var flushWaiters: [CheckedContinuation<Void, Never>] = []
     private var inFlightIDs = Set<UUID>()
     private var activeBatchCount = 0
 
@@ -61,9 +62,31 @@ actor AnalyticsSyncManager {
         }
 
         isSyncing = true
-        defer { isSyncing = false }
+        defer {
+            isSyncing = false
+            let waiters = flushWaiters
+            flushWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
 
         await performSync()
+    }
+
+    /// Attempts a synchronization or waits for the current cycle to finish.
+    /// Does not retry rejected events or bypass global synchronization policy.
+    func flush() async {
+        guard !Task.isCancelled else { return }
+
+        if isSyncing {
+            await withCheckedContinuation { continuation in
+                flushWaiters.append(continuation)
+            }
+            return
+        }
+
+        await sync()
     }
 
     // MARK: - Batch Selection

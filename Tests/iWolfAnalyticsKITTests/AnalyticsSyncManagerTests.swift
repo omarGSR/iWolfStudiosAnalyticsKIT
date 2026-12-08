@@ -146,6 +146,58 @@ struct AnalyticsSyncManagerTests {
         #expect(names == (10..<15).map { "event_\($0)" })
     }
 
+    // MARK: - Flush
+
+    @Test("Flush sends all eligible batches")
+    func testFlushDrainsBatches() async throws {
+        let context = try makeContext(responses: ["accepted": .accepted], batchSize: 1)
+        defer { context.cleanup() }
+        for _ in 0..<5 {
+            try await context.queue.enqueue(AnalyticsEvent(eventName: "accepted"))
+        }
+        await context.manager.flush()
+        #expect(await context.queue.count() == 0)
+        #expect(MockAnalyticsURLProtocol.requestCount == 5)
+    }
+
+    @Test("Flush respects global backoff")
+    func testFlushRespectsBackoff() async throws {
+        let context = try makeContext(responses: ["server_error": .serverError])
+        defer { context.cleanup() }
+        try await context.queue.enqueue(AnalyticsEvent(eventName: "server_error"))
+        await context.manager.flush()
+        await context.manager.flush()
+        #expect(await context.queue.count() == 1)
+        #expect(MockAnalyticsURLProtocol.requestCount == 1)
+    }
+
+    @Test("Concurrent flush joins the ongoing synchronization")
+    func testFlushJoinsSync() async throws {
+        let context = try makeContext(responses: ["accepted": .accepted])
+        defer { context.cleanup() }
+        try await context.queue.enqueue(AnalyticsEvent(eventName: "accepted"))
+        MockAnalyticsURLProtocol.holdAllResponses()
+        let syncTask = Task { await context.manager.sync() }
+        do {
+            try await waitForRequestCount(1)
+            let flushTask = Task {
+                await context.manager.flush()
+                return await context.queue.count()
+            }
+            // Allow the flush caller to enter while the response is held.
+            try? await Task.sleep(for: .milliseconds(100))
+            #expect(MockAnalyticsURLProtocol.releaseResponse(for: "accepted"))
+            await syncTask.value
+            #expect(await flushTask.value == 0)
+            #expect(MockAnalyticsURLProtocol.requestCount == 1)
+        } catch {
+            context.session.invalidateAndCancel()
+            syncTask.cancel()
+            await syncTask.value
+            throw error
+        }
+    }
+
     // MARK: - HTTP Responses
 
     @Test("HTTP 200 removes accepted events")
