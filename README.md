@@ -52,12 +52,22 @@ Remote Config carga la caché antes de retornar de configure; el fetch inicial s
 La aplicación es siempre la prioridad. Analytics persiste antes de enviar y recupera fallos con políticas diferenciadas; Remote Config conserva la última configuración válida y ofrece snapshots inmutables para lecturas coherentes. Ambos utilizan actores, coordinación explícita del ciclo de vida e infraestructura compartida sin acoplar sus servicios. Véanse las secciones Reliability & Design Guarantees de las guías para decisiones, edge cases y límites conocidos.
 
 ```swift
-let snapshot = await iWolfRemoteConfig.shared.currentSnapshot()
-let enabled = snapshot.value(for: IWRemoteConfigKey(
-    name: "FEATURE_ENABLED", defaultValue: true
-))
+enum MyAppKey: String, CaseIterable, Sendable {
+    case featureEnabled = "FEATURE_ENABLED"
+}
+
+if let update = await iWolfRemoteConfig.shared.resolveUpdate(
+    keys: MyAppKey.allCases,
+    changes: nil,
+    lastAppliedVersion: nil
+) {
+    let enabled = update.snapshot.value(for: IWRemoteConfigKey(
+        name: MyAppKey.featureEnabled, defaultValue: true
+    ))
+    // Apply enabled to the application.
+}
 ```
 
 ## Estado
 
-Revisión documental: 7 de diciembre de 2026. Último resultado comunicado: **144 tests en verde**. Para ejecutar la suite, abre el paquete en Xcode y utiliza Product → Test (⌘U), o `swift test` con un toolchain y plataforma compatibles. La documentación no implica una nueva ejecución de pruebas ni certificación de producción.
+Revisión documental: 13 de diciembre de 2026. Último resultado comunicado: **147 tests en verde**, antes del parche de `resolveUpdate()`. El parche añade 11 tests; objetivo: 158, pendiente de ejecución confirmada. Para ejecutar la suite, abre el paquete en Xcode y utiliza Product → Test (⌘U), o `swift test` con un toolchain y plataforma compatibles. La documentación no implica una nueva ejecución de pruebas ni certificación de producción.

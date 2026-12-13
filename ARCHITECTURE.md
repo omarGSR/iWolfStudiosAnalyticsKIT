@@ -2,7 +2,7 @@
 
 ## 1. Alcance y estado
 
-Revisión del código del 7 de diciembre de 2026. Un único producto y target Swift Package contiene dos servicios independientes: Analytics y Remote Config. Comparten infraestructura de red, identidad y resolución de directorios, pero no configuración, cola ni scheduler.
+Revisión de referencia del 7 de diciembre de 2026, actualizada el 13 de diciembre para el parche de `resolveUpdate()`. Un único producto y target Swift Package contiene dos servicios independientes: Analytics y Remote Config. Comparten infraestructura de red, identidad y resolución de directorios, pero no configuración, cola ni scheduler.
 
 ### Filosofía y modelo de concurrencia
 
@@ -217,7 +217,7 @@ El UUID usa la clave histórica `iWolfAnalytics.installationUUID`. Analytics con
 
 | Componente | Responsabilidad |
 | --- | --- |
-| `iWolfRemoteConfig` | Actor público, configuración, snapshot, deduplicación, observadores y ciclo de vida. |
+| `iWolfRemoteConfig` | Actor público, configuración, resolución de actualizaciones, snapshot interno, deduplicación, observadores y ciclo de vida. |
 | `IWRemoteConfigConfiguration` / `IWRemoteConfigLimits` | Configuración y límites temporales. |
 | `RemoteConfigAPIClient` / `RemoteConfigEndpoint` / `RemoteConfigAPIResponse` | GET condicional, contrato y errores. |
 | `RemoteConfigParameter` / `RemoteConfigValue` / `RemoteConfigJSONValue` | Decodificación tipada y JSON anidado. |
@@ -245,16 +245,22 @@ El almacenamiento usa `snapshot_<SHA256>.json`, con hash de URL base sin barras 
 
 El scheduler aplica ±5 % en RELEASE, no en DEBUG. El intervalo periódico se limita al rango de configuración; Retry-After puede extenderlo. El actor bloquea también los fetches manuales durante el plazo de rate limit. Los errores automáticos se silencian y se vuelve a intentar en el ciclo siguiente; no se aplica la política stopAndClear de Analytics. Véase [REMOTE_CONFIG.md](REMOTE_CONFIG.md) para contrato y uso.
 
-`currentSnapshot()` captura versión y valores en una sola operación aislada; los getters del actor delegan en ese modelo. La suscripción previa a la lectura inicial resuelve la ventana de arranque del consumidor, mientras que el snapshot resuelve la mezcla de versiones entre lecturas. Son protecciones distintas.
+`currentSnapshot()` es interno y captura versión y valores en una sola operación aislada; los getters del actor delegan en ese modelo. La API pública `resolveUpdate(keys:changes:lastAppliedVersion:)` devuelve opcionalmente una tupla `(snapshot: IWRemoteConfigSnapshot, keys: [Key])`, con claves RawRepresentable & Sendable cuyo RawValue es String.
+
+La resolución compara la versión actual con la última aplicada por el consumidor. Si coinciden, devuelve nil. Solo filtra claves afectadas cuando `changes.previousVersion` coincide con la última versión aplicada y `changes.version` coincide con el snapshot actual; si no hay claves relevantes devuelve nil. Sin cambios disponibles o sin continuidad verificable devuelve todas las claves solicitadas. La selección y captura se realizan sin suspensiones dentro del actor. El consumidor conserva su última versión aplicada y la actualiza después de aplicar el resultado; si recibe nil no avanza esa versión. Una notificación irrelevante puede provocar una resolución completa posterior, de forma conservadora.
+
+La suscripción previa a la lectura inicial resuelve la ventana de arranque del consumidor; el snapshot evita mezclar versiones y la resolución evita aplicar selectivamente cambios que ya no corresponden al estado actual. No garantiza frescura ni entrega de todas las versiones históricas.
 
 ## 13. Pruebas y límites
 
-Última ejecución comunicada por el desarrollador: **144 tests correctos**. No se ha ejecutado de nuevo la suite para esta revisión documental. El paquete utiliza Swift Testing y mocks URLProtocol, directorios temporales e inyección interna de dependencias.
+Última ejecución comunicada por el desarrollador: **147 tests correctos**, antes del parche de `resolveUpdate()`. Se han añadido 11 tests (objetivo: 158); no se ha confirmado su ejecución para esta revisión documental. El paquete utiliza Swift Testing y mocks URLProtocol, directorios temporales e inyección interna de dependencias.
 
 - Analytics: configuración concurrente, cola, serialización, errores, selección y envío concurrente, scheduler, instalación y ciclo de vida.
 - `RemoteConfigTests`: jitter parametrizado, límites, Retry-After, cambios, almacenamiento, scheduler, defaults y enteros inválidos.
 - `RemoteConfigAdvancedTests`: HTTP 200/304/429/500, snapshot inválido, caché ante fallo, replay/eliminación y reintento de persistencia.
 - `IWRemoteConfigSnapshotTests`: snapshot vacío, tipos, defaults, JSON y claves RawRepresentable. Los tests avanzados incluyen caché, inmutabilidad entre versiones y equivalencia con getters del actor.
 - `RemoteConfigConcurrencyTests`: fetch compartido parametrizado por status, stop durante fetch inicial y restart, múltiples observadores y cancelación.
+
+- `RemoteConfigResolveUpdateTests`: 11 casos añadidos para resolución inicial, misma versión, ausencia de cambios, continuidad, claves desconocidas, saltos de versión, cambios obsoletos, eliminación, coherencia, inmutabilidad y defaults antes de configurar. Pendientes de validación.
 
 La suite verde no constituye una auditoría de carreras. Queda por verificar específicamente el reset temporal tras fetch manual y la seguridad de los mocks bajo cancelación. No hay un test específico de activación del jitter por configuración de build. La integración local de Remote Config con una aplicación consumidora se ha probado durante el desarrollo; faltan validaciones de publicación, sandbox, suspensión/reanudación y entorno real de producción. No se ha auditado privacidad ni retención del backend.

@@ -64,10 +64,10 @@ JSON admite objetos y arrays, incluyendo valores anidados; no admite un escalar 
 
 ## Snapshots inmutables y claves tipadas
 
-`currentSnapshot()` captura en una sola entrada al actor una versión y su diccionario de valores. El resultado público `IWRemoteConfigSnapshot` es Sendable, con versión pública y valores privados. No expone ETag, fecha ni formato de almacenamiento. Su inicializador es interno.
+`currentSnapshot()` es interno. La API pública `resolveUpdate(keys:changes:lastAppliedVersion:)` captura en una sola entrada al actor una versión y su diccionario de valores y determina qué claves debe aplicar el consumidor. El resultado público `IWRemoteConfigSnapshot` es Sendable, con versión pública y valores privados. No expone ETag, fecha ni formato de almacenamiento. Su inicializador es interno.
 
 ```swift
-enum MyAppKey: String, CaseIterable {
+enum MyAppKey: String, CaseIterable, Sendable {
     case minBuild = "MIN_BUILD"
     case csvExportEnabled = "CSV_EXPORT_ENABLED"
 }
@@ -84,10 +84,16 @@ extension IWRemoteConfigKey where T == Bool {
     }
 }
 
-let snapshot = await iWolfRemoteConfig.shared.currentSnapshot()
-let minimum = snapshot.value(for: .minBuild)
-let enabled = snapshot.value(for: .csvExportEnabled)
-let version = snapshot.version
+if let update = await iWolfRemoteConfig.shared.resolveUpdate(
+    keys: MyAppKey.allCases,
+    changes: nil,
+    lastAppliedVersion: nil
+) {
+    let minimum = update.snapshot.value(for: .minBuild)
+    let enabled = update.snapshot.value(for: .csvExportEnabled)
+    let version = update.snapshot.version
+    // Apply values and retain version.
+}
 ```
 
 El inicializador de IWRemoteConfigKey acepta String o RawRepresentable con RawValue == String. Las extensiones por tipo son una decisión de la aplicación, no un catálogo de claves del SDK. Para JSON se utiliza `snapshot.decodeJSON(for:)` con la misma clave tipada que en el actor.
@@ -95,6 +101,19 @@ El inicializador de IWRemoteConfigKey acepta String o RawRepresentable con RawVa
 **Motivo:** dos lecturas independientes con await pueden observar versiones distintas si un fetch termina entre ambas. El snapshot evita esa mezcla: después de capturarlo no hay más suspensiones para leer valores. Una actualización posterior no modifica el snapshot anterior. Swift Dictionary y Data usan semántica de valor y copy-on-write; no se necesita una copia profunda explícita ni una consulta HTTP o de disco por lectura.
 
 El actor delega sus getters al mismo modelo público, de modo que defaults y decodificación no divergen. Sin configuración o sin caché/respuesta se obtiene versión 0 y valores vacíos, no nil. Los defaults pertenecen a la clave y se resuelven al leer. Un snapshot es una vista coherente de un instante, no una suscripción ni una garantía de frescura.
+
+## Resolución de actualizaciones
+
+`resolveUpdate(keys:changes:lastAppliedVersion:)` devuelve `(snapshot: IWRemoteConfigSnapshot, keys: [Key])?`. `Key` debe conformar a `RawRepresentable & Sendable` con `RawValue == String`. El consumidor pasa todas sus claves conocidas, la notificación recibida (o nil) y la última versión aplicada (nil al arrancar).
+
+| Situación | Resultado |
+| --- | --- |
+| Versión actual igual a la última aplicada | nil |
+| Continuidad exacta: previousVersion coincide con la última aplicada y version con la actual | Solo claves afectadas, incluidas eliminaciones |
+| Continuidad exacta sin claves relevantes | nil |
+| Inicio, ausencia de cambios o versiones no coincidentes | Todas las claves solicitadas |
+
+La selección de claves y el snapshot corresponden a la misma operación aislada, sin await intermedio. Aplicar las claves devueltas y guardar `snapshot.version` después de aplicar los valores. Si devuelve nil, conservar la última versión aplicada. Un salto posterior puede requerir una actualización completa aunque las notificaciones intermedias solo afectasen a claves desconocidas. La versión 0 permite aplicar defaults en el arranque sin caché.
 
 ## Observación de cambios
 
@@ -395,15 +414,16 @@ Remote Config no es una frontera de seguridad ni garantiza desactivación inmedi
 | Picos de instalaciones | Jitter ±5 % por ciclo RELEASE; DEBUG determinista. No se aplica al fetch inicial ni manual. |
 | HTTP 429 | Retry-After en segundos o fecha HTTP; fallback al intervalo configurado. Bloqueo también para fetch manual; siguiente polling usa el mayor plazo entre intervalo y espera de servidor. |
 | Respuesta inválida | Validar versión, tipos, duplicados y estructura completa antes de sustituir snapshot. Un 304 sin ETag enviado es inválido. |
-| Mezcla de versiones | Snapshot público inmutable, capturado en una única llamada al actor; getters centralizados. |
+| Mezcla de versiones | Snapshot público inmutable y claves resueltas en una única llamada al actor; getters centralizados. |
+| Notificación obsoleta o salto de versión | resolveUpdate aplica todas las claves si no puede verificar continuidad; evita perder cambios por filtrado prematuro. |
 | Clave eliminada | Reemplazo completo, no merge. La lectura vuelve al default, nunca recupera una clave de una versión anterior. |
 | Fallo de red o identidad | Mantener última configuración válida; no aplicar stopAndClear de Analytics. |
 | Caché corrupta | Continuar sin caché y permitir fetch; defaults hasta disponer de valores. |
 | Fallo de persistencia | Mantener snapshot válido en memoria, notificar cambios incluso si falla el guardado y reintentar escritura en un 304 posterior mediante needsPersistence. |
 | Entornos mezclados | Archivo de caché identificado por hash de URL base y app key, dentro del bundle. |
-| Cambios durante arranque | Registrar AsyncStream antes de leer snapshot inicial; las notificaciones posteriores quedan disponibles para el consumidor. Replay inicial de valores no vacíos. |
+| Cambios durante arranque | Registrar AsyncStream antes de resolver snapshot inicial; las notificaciones posteriores quedan disponibles para el consumidor. Replay inicial de valores no vacíos. |
 | Observadores abandonados | Continuaciones identificadas por UUID, eliminación al terminar stream y cancelación de tareas por su propietario. |
-| Parámetros desconocidos | El SDK no conoce nombres de aplicación; el consumidor filtra affectedKeys mediante su enum CaseIterable. Un nuevo nombre con tipo soportado no exige actualizar la app. |
+| Parámetros desconocidos | El SDK no conoce nombres de aplicación; resolveUpdate filtra las claves conocidas del consumidor cuando existe continuidad verificable. Un nuevo nombre con tipo soportado no exige actualizar la app. |
 
 ### Patrón centralizado de consumo (Observation)
 
@@ -419,6 +439,7 @@ import iWolfAnalyticsKIT
 final class RemoteConfigManager {
     @ObservationIgnored private var observationTask: Task<Void, Never>?
     @ObservationIgnored private var isConfiguring = false
+    @ObservationIgnored private var lastAppliedVersion: Int?
     private var hasLoadedInitialConfig = false
     private(set) var isUpdateRequired = false
     private(set) var csvExportEnabled = false
@@ -452,14 +473,14 @@ final class RemoteConfigManager {
     private func refreshConfiguration(
         changes: IWRemoteConfigChanges? = nil
     ) async {
-        if let changes {
-            let hasRelevantChanges = MyAppKey.allCases.contains {
-                changes.contains($0)
-            }
-            guard hasRelevantChanges else { return }
-        }
-        let snapshot = await iWolfRemoteConfig.shared.currentSnapshot()
-        for key in MyAppKey.allCases {
+        guard let update = await iWolfRemoteConfig.shared.resolveUpdate(
+            keys: MyAppKey.allCases,
+            changes: changes,
+            lastAppliedVersion: lastAppliedVersion
+        ) else { return }
+
+        let snapshot = update.snapshot
+        for key in update.keys {
             switch key {
             case .minBuild:
                 isUpdateRequired = currentBuild < snapshot.value(for: .minBuild)
@@ -467,6 +488,7 @@ final class RemoteConfigManager {
                 csvExportEnabled = snapshot.value(for: .csvExportEnabled)
             }
         }
+        lastAppliedVersion = snapshot.version
         hasLoadedInitialConfig = true
     }
 }
@@ -474,7 +496,7 @@ final class RemoteConfigManager {
 
 El ejemplo utiliza MyAppKey y las extensiones del apartado Snapshots. El propietario SwiftUI conserva el manager con `@State`, lo inyecta con `.environment(manager)` y llama configure desde una tarea capturando errores. La vista usa `@Environment(RemoteConfigManager.self) private var remoteConfigManager` y `.disabled(!remoteConfigManager.canExportCSV)`. Validar también en la acción. No hace falta un observer por vista.
 
-Registrar primero el stream evita una ventana sin suscripción; procesar el bucle secuencialmente evita lanzar tareas independientes que apliquen resultados fuera de orden. El filtro omite notificaciones ajenas, pero la lectura inicial siempre consulta todas las claves. Cada refresh lee el snapshot más reciente, no necesariamente la versión histórica indicada por la notificación. El switch exhaustivo obliga a considerar nuevas claves locales. Las asignaciones no contienen await; no se promete una transacción única de Observation. Una segunda llamada a configure del manager retorna sin esperar la primera.
+Registrar primero el stream evita una ventana sin suscripción; procesar el bucle secuencialmente evita lanzar tareas independientes que apliquen resultados fuera de orden. `resolveUpdate()` omite notificaciones irrelevantes solo cuando existe continuidad verificable; la lectura inicial y los saltos de versión aplican todas las claves. Cada refresh resuelve el snapshot más reciente, no necesariamente la versión histórica indicada por la notificación. La última versión aplicada se guarda después del switch; si la resolución devuelve nil no se modifica. El switch exhaustivo obliga a considerar nuevas claves locales. Las asignaciones no contienen await; no se promete una transacción única de Observation. Una segunda llamada a configure del manager retorna sin esperar la primera.
 
 ### Límites y decisiones conscientes
 
