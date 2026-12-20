@@ -302,7 +302,7 @@ actor AnalyticsSyncScheduler {
 
             do {
                 try await Task.sleep(
-                    for: .seconds(interval)
+                    nanoseconds: UInt64(interval * 1_000_000_000)
                 )
             } catch {
                 return

@@ -89,7 +89,15 @@ enum AnalyticsDeviceInfo {
     }()
 
     static var country: String? {
-        guard let country = Locale.current.region?.identifier.uppercased(),
+        let regionCode: String?
+
+        if #available(iOS 16.0, macOS 13.0, *) {
+            regionCode = Locale.current.region?.identifier
+        } else {
+            regionCode = Locale.current.regionCode
+        }
+
+        guard let country = regionCode?.uppercased(),
               country.range(
                   of: "^[A-Z]{2}$",
                   options: .regularExpression
