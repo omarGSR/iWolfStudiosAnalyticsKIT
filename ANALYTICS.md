@@ -107,7 +107,32 @@ Cuando la aplicación vuelve a estar activa, se puede solicitar una reevaluació
 await iWolfAnalyticsKIT.shared.applicationDidBecomeActive()
 ```
 
-Este método **no** genera un nuevo `app_open`; solo solicita al scheduler que reevalúe los eventos pendientes.
+Este método **no** genera un nuevo `app_open`. Solicita la reevaluación del scheduler sin esperar a HTTP, y comienza un intervalo activo si Engagement está habilitado.
+
+### Engagement (opcional)
+
+Actívalo por aplicación durante la configuración, únicamente cuando el backend admita el evento:
+
+```swift
+let configuration = AnalyticsConfiguration(
+    isEngagementTrackingEnabled: true
+)
+try await iWolfAnalyticsKIT.shared.configure(configuration)
+```
+
+Por defecto está desactivado. Llama a `applicationDidBecomeActive()` tras la primera configuración si la aplicación sigue activa, y en cada activación posterior. Cuando deje de estar activa, llama a:
+
+```swift
+try await iWolfAnalyticsKIT.shared.applicationWillResignActive()
+```
+
+Se registra un único evento común `app_engagement` con metadata `duration_seconds` (entero positivo en formato String), sin `session_uuid`. Se descartan intervalos inferiores a un segundo. Las activaciones repetidas no reinician el intervalo y las desactivaciones repetidas no lo duplican.
+
+El SDK usa `ContinuousClock` desde iOS 16 y en macOS 14+, con `DispatchTime` como alternativa monotónica en iOS 15. No necesita timers; solo registra la diferencia entre activación y desactivación. No transmite valores absolutos del reloj monotónico.
+
+Los callbacks de ciclo de vida deben llegar en orden, serializados por el manager de la aplicación. Si la app usa escenas, el consumidor debe traducir las transiciones de escena a un único estado activo de aplicación. Antes de hacer `flush()` al entrar en background, hay que esperar al tracking pendiente y a `applicationWillResignActive()`, que persiste el evento antes de retornar. Si todavía no hay configuración, las notificaciones se ignoran; no se cuenta el tiempo anterior a la primera activación registrada. Un cierre inesperado o un error de escritura pueden perder el tramo en curso. El tiempo activo no garantiza interacción humana real.
+
+El Privacy Manifest declara el motivo 35F9.1 de la categoría System Boot Time para la medición local de intervalos; solo se transmite la duración transcurrida.
 
 Para suspender y reanudar la sincronización automática:
 

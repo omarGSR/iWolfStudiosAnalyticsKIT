@@ -25,6 +25,9 @@ public actor iWolfAnalyticsKIT {
     private var isConfigured = false
     private var configurationTask: Task<Void, Error>?
 
+    private var isEngagementTrackingEnabled = true
+    private var engagementTracker = AnalyticsEngagementTracker()
+
     private init() {
         self.injectedQueue = nil
         self.injectedAPIClient = nil
@@ -33,10 +36,12 @@ public actor iWolfAnalyticsKIT {
     /// Creates an isolated SDK instance for testing.
     internal init(
         queue: AnalyticsEventQueue,
-        apiClient: AnalyticsAPIClient? = nil
+        apiClient: AnalyticsAPIClient? = nil,
+        engagementTracker: AnalyticsEngagementTracker = AnalyticsEngagementTracker()
     ) {
         self.injectedQueue = queue
         self.injectedAPIClient = apiClient
+        self.engagementTracker = engagementTracker
     }
 
     // MARK: - Configuration
@@ -108,11 +113,17 @@ public actor iWolfAnalyticsKIT {
             self.syncManager = syncManager
             self.syncScheduler = syncScheduler
             
+#if os(macOS)
+            self.isEngagementTrackingEnabled = false
+#else
+            self.isEngagementTrackingEnabled = configuration.isEngagementTrackingEnabled
+#endif
+            
             self.isConfigured = true
-
+            
             // Enable automatic synchronization.
             await syncScheduler.start()
-
+            
             // Sync if there are events from a previous execution. We use two becouse the we just added a "app_open"
             await syncScheduler.syncIfNeeded(minEvents: 2)
         }
@@ -193,14 +204,50 @@ public actor iWolfAnalyticsKIT {
 
     // MARK: - Application Lifecycle
 
-    /// Re-evaluates pending events when the app becomes active.
+    /// Starts measuring an active interval if engagement tracking is enabled,
+    /// and requests a re-evaluation of pending events.
+    ///
+    /// Call after successful configuration on the first foreground activation
+    /// and on subsequent activations. Repeated calls do not reset measurement.
+    /// The caller must deliver lifecycle transitions in their actual order.
     public func applicationDidBecomeActive() async {
 
         guard isConfigured else {
             return
         }
 
-        await syncScheduler?.applicationDidBecomeActive()
+        if isEngagementTrackingEnabled {
+            engagementTracker.start()
+        }
+
+        // Do not block lifecycle notifications behind an HTTP request.
+        // The scheduler already coordinates concurrent evaluations.
+        if let syncScheduler {
+            Task {
+                await syncScheduler.applicationDidBecomeActive()
+            }
+        }
+    }
+
+    /// Ends the active interval and persists an app_engagement event.
+    ///
+    /// No-op when disabled, unconfigured, or already inactive.
+    /// Intervals shorter than one second are ignored.
+    /// Does not await network delivery. Await before a background flush.
+    public func applicationWillResignActive() async throws {
+
+        guard isConfigured, isEngagementTrackingEnabled,
+              let seconds = engagementTracker.stop() else {
+            return
+        }
+
+    
+        // The tracker is already inactive before the first suspension point,
+        // so duplicate resign notifications cannot enqueue the same interval.
+        try await track(
+            "app_engagement",
+            metadata: ["duration_seconds": String(seconds)]
+        )
     }
 
     /// Stops automatic synchronization.

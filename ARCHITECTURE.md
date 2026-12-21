@@ -94,6 +94,10 @@ Aplicación (MyApp / iOS o macOS)
 
 `sync()` solicita al manager sincronizar, sin aplicar los umbrales temporales del scheduler. `applicationDidBecomeActive()` reevalúa la cola si el SDK está configurado. `stopAutomaticSync()` y `startAutomaticSync()` controlan el scheduler, no restablecen automáticamente un manager detenido por error permanente.
 
+El tracker de Engagement es estado interno del actor, habilitado explícitamente mediante `AnalyticsConfiguration.isEngagementTrackingEnabled`. `applicationDidBecomeActive()` inicia el tramo antes de solicitar la evaluación del scheduler en una tarea separada, sin esperar a la red. `applicationWillResignActive()` consume el tramo una sola vez (antes de cualquier suspensión), descarta duraciones menores de un segundo y utiliza el mismo `track()` persistente con `app_engagement` y `duration_seconds`. No introduce timers ni utiliza el identificador de sesión funcional.
+
+El consumidor debe entregar las transiciones de ciclo de vida en orden, comenzar la medición tras configurar el SDK si la aplicación sigue activa, y esperar al tracking de Engagement antes del flush de background. Los callbacks previos a la configuración se ignoran. Un tramo aún no persistido se pierde ante un cierre inesperado o un error de escritura.
+
 No hay un hook público de cierre obligatorio. El almacenamiento persistente evita que el cierre normal de la aplicación requiera esperar a la red.
 
 ## 5. Cola persistente

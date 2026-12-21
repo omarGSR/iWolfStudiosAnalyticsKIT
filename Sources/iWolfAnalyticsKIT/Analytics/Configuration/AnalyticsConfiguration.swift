@@ -19,6 +19,8 @@ public struct AnalyticsConfiguration: Sendable {
     public let syncIntervalScheduler: TimeInterval
     public let minEventsToSyncScheduler: Int
     public let forcedSyncIntervalScheduler: TimeInterval
+
+    public let isEngagementTrackingEnabled: Bool
     
     /// Creates an analytics configuration with customizable batching,
     /// retry limits, concurrent requests, and automatic synchronization.
@@ -35,6 +37,7 @@ public struct AnalyticsConfiguration: Sendable {
     ///   - syncIntervalScheduler: Interval between automatic sync checks.
     ///   - minEventsToSyncScheduler: Minimum pending events required for automatic sync.
     ///   - forcedSyncIntervalScheduler: Maximum waiting interval before forcing a sync.
+    ///   - isEngagementTrackingEnabled: Opts in to automatic app_engagement events from lifecycle callbacks.
     public init(
         baseURL: URL = URL(
             string: "https://api.iwolfstudios.io"
@@ -45,11 +48,18 @@ public struct AnalyticsConfiguration: Sendable {
         maxSimultaneousRequests: Int = AnalyticsLimits.defaultSimultaneousRequests,
         syncIntervalScheduler: TimeInterval = AnalyticsLimits.defaultSchedulerSyncInterval,
         minEventsToSyncScheduler: Int = AnalyticsLimits.defaultSchedulerMinEventsToSync,
-        forcedSyncIntervalScheduler: TimeInterval = AnalyticsLimits.defaultForcedSyncMaxInterval
+        forcedSyncIntervalScheduler: TimeInterval = AnalyticsLimits.defaultForcedSyncMaxInterval,
+        isEngagementTrackingEnabled: Bool = true
     ) {
         self.baseURL = baseURL
         self.appKey = appKey
-
+        
+#if os(macOS)
+        self.isEngagementTrackingEnabled = false
+#else
+        self.isEngagementTrackingEnabled = isEngagementTrackingEnabled
+#endif
+        
         self.batchSize = min(
             max(batchSize, AnalyticsLimits.minBatchEvents),
             AnalyticsLimits.maxBatchEvents

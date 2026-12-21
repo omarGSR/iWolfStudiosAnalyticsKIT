@@ -11,7 +11,7 @@ import Foundation
 public enum IWRemoteConfigLimits {
     
 #if DEBUG
-    public static let minFetchInterval: TimeInterval = 60 * 1 // 1 min
+    public static let minFetchInterval: TimeInterval = 20 * 1 // 1 min
 #else
     public static let minFetchInterval: TimeInterval = 60 * 10 // 10 min
 #endif
