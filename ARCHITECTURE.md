@@ -26,6 +26,10 @@ El Core compartido evita duplicar transporte e identidad sin acoplar los ciclos 
 
 | Componente | Responsabilidad |
 | --- | --- |
+| `IWAnalyticsClient` | Fachada pública MainActor; entrada síncrona de configuración, tracking y lifecycle; flush asíncrono. |
+| `AnalyticsOperationCoordinator` | Encadena operaciones locales en orden de entrada, comparte configuración y captura la barrera de flush sin serializar las peticiones HTTP. |
+| `AnalyticsBackgroundFlushCoordinator` | Coordina una tarea de flush en background con generación y lease de ejecución; no cancela escrituras pendientes. |
+| `UIKitAnalyticsBackgroundExecution` | Adaptador exclusivo de aplicaciones iOS para solicitar/finalizar el tiempo de ejecución de UIKit. |
 | `iWolfAnalyticsKIT` | Actor de entrada pública; configuración, `track`, `sync` y ciclo de vida. |
 | `AnalyticsConfiguration` | URL base, app key, tamaño de batch, máximo de reintentos y concurrencia HTTP. |
 | `AnalyticsEvent` | Evento con UUID, fecha, nombre, sesión opcional y metadatos. |
@@ -88,15 +92,24 @@ Aplicación (MyApp / iOS o macOS)
 
 ## 4. API pública y ciclo de vida
 
+`IWAnalyticsClient` es la API ordenada opcional en MainActor. La app registra configuración y operaciones sin crear tareas independientes. Un coordinador interno captura el predecesor y el intento de configuración en cada operación; la persistencia ocurre en la cola existente del actor. El evento se construye en el punto de entrada, conservando su UUID y su fecha aun si la configuración tarda. Un fallo de configuración invalida las operaciones que esperaban ese intento, un fallo de persistencia no bloquea la siguiente operación. La referencia a la última tarea se limpia mediante una generación para evitar que una operación antigua elimine el trabajo más reciente.
+
+El flush toma un snapshot de la tarea de configuración y de la cola de operaciones hasta el momento de la llamada, espera su finalización y llama al flush preexistente. No forma parte de la cadena de escrituras: la latencia HTTP no impide registrar nuevos eventos. Se mantienen los límites/batches/backoff del manager y la semántica best-effort de un flush que puede unirse a una sincronización en curso. La barrera de operaciones no cubre llamadas directas al actor ni implica entrega exactamente una vez o cola vacía.
+
+La capa de lifecycle de iOS usa el mismo coordinador, un snapshot al entrar en background y un adaptador UIKit anotado como no disponible para app extensions. La expiración cancela la tarea de flush y libera el lease; un callback o una finalización antigua no puede cerrar el lease actual. No configura Analytics por un callback de background y no cancela tracking pendiente. macOS continúa sin integración de UIKit.
+
+La API asíncrona original se mantiene:
+
+
 `iWolfAnalyticsKIT` es un `actor` con singleton `shared` y un inicializador interno para tests. `configure(_:)` se ejecuta una vez por proceso; las llamadas concurrentes esperan la misma tarea de inicialización. Encola un `app_open` antes de arrancar el scheduler.
 
 `track()` construye el evento, lo **persiste** y lanza una tarea para `eventEnqueued()`. La tarea de notificación puede terminar después del retorno de `track()`; la persistencia es la garantía inmediata.
 
 `sync()` solicita al manager sincronizar, sin aplicar los umbrales temporales del scheduler. `applicationDidBecomeActive()` reevalúa la cola si el SDK está configurado. `stopAutomaticSync()` y `startAutomaticSync()` controlan el scheduler, no restablecen automáticamente un manager detenido por error permanente.
 
-El tracker de Engagement es estado interno del actor, habilitado explícitamente mediante `AnalyticsConfiguration.isEngagementTrackingEnabled`. `applicationDidBecomeActive()` inicia el tramo antes de solicitar la evaluación del scheduler en una tarea separada, sin esperar a la red. `applicationWillResignActive()` consume el tramo una sola vez (antes de cualquier suspensión), descarta duraciones menores de un segundo y utiliza el mismo `track()` persistente con `app_engagement` y `duration_seconds`. No introduce timers ni utiliza el identificador de sesión funcional.
+El tracker de Engagement es estado interno del actor, configurable mediante `AnalyticsConfiguration.isEngagementTrackingEnabled` (por defecto activo en iOS, forzosamente desactivado en macOS). `applicationDidBecomeActive()` inicia el tramo antes de solicitar la evaluación del scheduler en una tarea separada, sin esperar a la red. `applicationWillResignActive()` consume el tramo una sola vez (antes de cualquier suspensión), descarta duraciones menores de un segundo y utiliza el mismo `track()` persistente con `app_engagement` y `duration_seconds`. No introduce timers ni utiliza el identificador de sesión funcional.
 
-El consumidor debe entregar las transiciones de ciclo de vida en orden, comenzar la medición tras configurar el SDK si la aplicación sigue activa, y esperar al tracking de Engagement antes del flush de background. Los callbacks previos a la configuración se ignoran. Un tramo aún no persistido se pierde ante un cierre inesperado o un error de escritura.
+El consumidor debe entregar las transiciones de ciclo de vida de aplicación en orden. Con la API directa del actor debe serializarlas y esperar al tracking de Engagement antes del flush de background; la fachada ordenada centraliza esa coordinación. Los callbacks previos a la configuración se ignoran. Un tramo aún no persistido se pierde ante un cierre inesperado o un error de escritura.
 
 No hay un hook público de cierre obligatorio. El almacenamiento persistente evita que el cierre normal de la aplicación requiera esperar a la red.
 
@@ -266,5 +279,7 @@ La suscripción previa a la lectura inicial resuelve la ventana de arranque del 
 - `RemoteConfigConcurrencyTests`: fetch compartido parametrizado por status, stop durante fetch inicial y restart, múltiples observadores y cancelación.
 
 - `RemoteConfigResolveUpdateTests`: 11 casos añadidos para resolución inicial, misma versión, ausencia de cambios, continuidad, claves desconocidas, saltos de versión, cambios obsoletos, eliminación, coherencia, inmutabilidad y defaults antes de configurar. Pendientes de validación.
+
+La refactorización de diciembre añade `AnalyticsOperationCoordinatorTests` (8 casos) y `AnalyticsBackgroundFlushCoordinatorTests` (4 casos): orden de entradas durante configuración, reintento tras fallo, continuación tras fallo de disco, barrera de flush, tracking durante HTTP, cancelación, integración offline con la cola real y API anterior, denegación/expiración/liberación del tiempo de background y generaciones. Se alinean además los tests de Engagement con la política preexistente por plataforma. Pendientes de ejecución en Xcode (macOS e iOS); no se ha verificado una nueva cifra de tests en verde.
 
 La suite verde no constituye una auditoría de carreras. Queda por verificar específicamente el reset temporal tras fetch manual y la seguridad de los mocks bajo cancelación. No hay un test específico de activación del jitter por configuración de build. La integración local de Remote Config con una aplicación consumidora se ha probado durante el desarrollo; faltan validaciones de publicación, sandbox, suspensión/reanudación y entorno real de producción. No se ha auditado privacidad ni retención del backend.

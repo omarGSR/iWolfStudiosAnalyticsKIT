@@ -24,6 +24,21 @@ Selecciona el producto `iWolfAnalyticsKIT` y una referencia publicada del reposi
 
 ## Inicio rápido
 
+Para apps con callbacks síncronos en MainActor:
+
+```swift
+import iWolfAnalyticsKIT
+
+let analytics = IWAnalyticsClient.shared
+analytics.configure(AnalyticsConfiguration())
+analytics.sendEvent("settings_opened")
+await analytics.flush()
+```
+
+El cliente ordena configuración, tracking y lifecycle; el actor existente conserva la persistencia y el envío. El flush espera las operaciones anteriores sin bloquear las posteriores durante HTTP. Consulta [ANALYTICS.md](ANALYTICS.md) para integrar el lifecycle de iOS y macOS y conocer sus límites.
+
+La API asíncrona original sigue disponible:
+
 ```swift
 import iWolfAnalyticsKIT
 
@@ -70,4 +85,4 @@ if let update = await iWolfRemoteConfig.shared.resolveUpdate(
 
 ## Estado
 
-Revisión documental: 13 de diciembre de 2026. Último resultado comunicado: **147 tests en verde**, antes del parche de `resolveUpdate()`. El parche añade 11 tests; objetivo: 158, pendiente de ejecución confirmada. Para ejecutar la suite, abre el paquete en Xcode y utiliza Product → Test (⌘U), o `swift test` con un toolchain y plataforma compatibles. La documentación no implica una nueva ejecución de pruebas ni certificación de producción.
+Revisión documental: 26 de diciembre de 2026, API ordenada y background flush añadidos (12 tests nuevos pendientes de ejecución). Último resultado comunicado: **147 tests en verde**, antes del parche de `resolveUpdate()`. El parche añade 11 tests; objetivo: 158, pendiente de ejecución confirmada. Para ejecutar la suite, abre el paquete en Xcode y utiliza Product → Test (⌘U), o `swift test` con un toolchain y plataforma compatibles. La documentación no implica una nueva ejecución de pruebas ni certificación de producción.

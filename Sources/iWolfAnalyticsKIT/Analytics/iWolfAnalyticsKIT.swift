@@ -150,15 +150,21 @@ public actor iWolfAnalyticsKIT {
         metadata: [String: String]? = nil
     ) async throws {
 
-        guard let queue else {
-            throw AnalyticsSDKError.notConfigured
-        }
-
         let event = AnalyticsEvent(
             eventName: eventName,
             sessionUUID: sessionUUID,
             metadata: metadata
         )
+
+        try await persist(event)
+    }
+
+    /// Shared by the async API and the ordered client. The ordered client
+    /// creates the event on submission to preserve its original occurrence date.
+    internal func persist(_ event: AnalyticsEvent) async throws {
+        guard let queue else {
+            throw AnalyticsSDKError.notConfigured
+        }
 
         // Always persist before notifying the scheduler.
         try await queue.enqueue(event)

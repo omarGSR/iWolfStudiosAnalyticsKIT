@@ -374,6 +374,13 @@ actor AnalyticsSyncManager {
                         maxRetries: configuration.maxRetries
                     )
 
+#if DEBUG
+let rejectedCount = apiResponse.data.rejected.count
+let acceptedCount = result.batch.count - rejectedCount
+
+print("[iWolfAnalytics SDK] Sent \(acceptedCount) events (rejected: \(rejectedCount))")
+#endif
+                    
                     return .success
 
                 } catch {

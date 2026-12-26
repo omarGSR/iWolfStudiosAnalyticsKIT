@@ -49,10 +49,16 @@ private final class EngagementOfflineURLProtocol: URLProtocol {
 @Suite("Analytics Engagement", .serialized)
 struct AnalyticsEngagementTests {
 
-    @Test("Engagement is disabled by default")
+    @Test("Engagement defaults match the platform policy")
     func defaultConfiguration() {
+        #if os(macOS)
         #expect(!AnalyticsConfiguration().isEngagementTrackingEnabled)
+        #expect(!AnalyticsConfiguration(isEngagementTrackingEnabled: true).isEngagementTrackingEnabled)
+        #else
+        #expect(AnalyticsConfiguration().isEngagementTrackingEnabled)
         #expect(AnalyticsConfiguration(isEngagementTrackingEnabled: true).isEngagementTrackingEnabled)
+        #endif
+        #expect(!AnalyticsConfiguration(isEngagementTrackingEnabled: false).isEngagementTrackingEnabled)
     }
 
     @Test("Stopping without activation does not produce a duration")
@@ -199,6 +205,9 @@ struct AnalyticsEngagementTests {
         #expect(await context.engagementEvents().isEmpty)
     }
 
+    // The production SDK intentionally disables engagement on macOS, even
+    // when the consumer requests it. Keep the positive integration tests on iOS.
+    #if os(iOS)
     @Test("The first tracked interval persists an event without a session UUID")
     func firstIntervalPersistence() async throws {
         let context = try await makeContext(enabled: true)
@@ -268,4 +277,17 @@ struct AnalyticsEngagementTests {
         #expect(events.compactMap { $0.metadata?["duration_seconds"] } == ["2", "9"])
         #expect(Set(events.map(\.id)).count == 2)
     }
+    #elseif os(macOS)
+    @Test("macOS does not emit engagement even when requested")
+    func macOSEngagementDisabled() async throws {
+        let context = try await makeContext(enabled: true)
+        defer { context.cleanup() }
+
+        await context.sdk.applicationDidBecomeActive()
+        context.clock.advance(milliseconds: 5000)
+        try await context.sdk.applicationWillResignActive()
+
+        #expect(await context.engagementEvents().isEmpty)
+    }
+    #endif
 }

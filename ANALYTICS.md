@@ -4,7 +4,47 @@ SDK de analítica de **iWolf Studios** distribuido como **Swift Package**, dise�
 
 Guía de integración de Analytics. Para instalación y requisitos, consulta [README.md](README.md).
 
-## Inicio rápido
+## API ordenada recomendada para aplicaciones
+
+`IWAnalyticsClient.shared` es una fachada `@MainActor` del actor existente. Registra las operaciones sin crear un `Task` en la app por cada evento.
+
+```swift
+import iWolfAnalyticsKIT
+
+// En el contexto @MainActor de la aplicación:
+let analytics = IWAnalyticsClient.shared
+analytics.configure(AnalyticsConfiguration())
+analytics.sendEvent("settings_opened")
+await analytics.flush()
+```
+
+- `configure` registra una inicialización sin bloquear al llamante; las llamadas repetidas se agrupan. `await waitForConfiguration()` devuelve si el intento registrado ha terminado correctamente.
+- `sendEvent` registra la operación de forma síncrona y crea el evento (UUID, fecha y metadata) en ese momento; la persistencia se ejecuta después en el actor, en orden de entrada. Las llamadas sin configuración iniciada se ignoran. Si la configuración falla, las operaciones asociadas se omiten, como en los managers originales; se puede reintentar mediante una nueva llamada explícita a `configure`.
+- `flush()` espera el intento de configuración y las operaciones registradas al comenzar la llamada, después solicita el flush ya existente del actor. No inserta HTTP en la cola de operaciones; nuevos eventos pueden persistirse mientras el flush espera la red. Una operación posterior puede entrar en el mismo envío, pero no es requisito de la barrera. Si la persistencia falla, el evento no se considera guardado; los siguientes eventos pueden continuar.
+- El cliente registra errores en DEBUG, no los propaga a los llamantes ni garantiza una cola vacía o la entrega. Para esperar confirmación de persistencia o recibir errores utiliza la API asíncrona original del actor.
+
+La fachada y el actor utilizan **la misma instancia del SDK y la misma cola persistente**. No son dos motores de Analytics. El actor sigue ofreciendo `configure`, `track`, `sync` y `flush` para consumidores asíncronos. Conviene no mezclar llamadas de tracking/lifecycle de ambas APIs si se necesita el orden FIFO de la fachada: las llamadas directas al actor no atraviesan su barrera. Se pueden seguir utilizando controles independientes del actor, como `stopAutomaticSync()`.
+
+### Ciclo de vida con la fachada
+
+iOS: en los callbacks de aplicación (o en una traducción de escenas a un estado activo global):
+
+```swift
+// applicationDidBecomeActive:
+analytics.applicationDidBecomeActive(AnalyticsConfiguration())
+
+// applicationWillResignActive:
+analytics.applicationWillResignActive()
+
+// applicationDidEnterBackground:
+analytics.applicationDidEnterBackground()
+```
+
+La primera activación registra la configuración; si falló se puede reintentar en la siguiente activación. Los callbacks exclusivos de background no inician configuración. El SDK registra el cierre del intervalo de Engagement (incluido el fallback al entrar en background), solicita tiempo adicional a UIKit y espera la barrera antes del flush. Si UIKit deniega ese tiempo, no se inicia un flush de background; el tracking pendiente no se cancela. Las notificaciones repetidas mientras existe un flush de background no adquieren otra tarea. Una generación protege la liberación de la tarea frente a callbacks tardíos y la expiración cancela únicamente la tarea de flush de background, no el tracking encolado. Un envío ya iniciado puede terminar después del vencimiento. No se garantiza persistencia de operaciones que todavía no llegaron al disco antes de que el sistema suspenda o finalice el proceso.
+
+La API de background específica de UIKit solo está disponible para aplicaciones iOS, no app extensions. En macOS usa `configure`, `sendEvent` y `flush`; no se usa UIKit. Los callbacks de ciclo de vida siguen siendo responsabilidad de la app (no hay registro automático de observers).
+
+## Inicio rápido — API asíncrona original
 
 ```swift
 import iWolfAnalyticsKIT
@@ -120,7 +160,7 @@ let configuration = AnalyticsConfiguration(
 try await iWolfAnalyticsKIT.shared.configure(configuration)
 ```
 
-Por defecto está desactivado. Llama a `applicationDidBecomeActive()` tras la primera configuración si la aplicación sigue activa, y en cada activación posterior. Cuando deje de estar activa, llama a:
+Por defecto está habilitado en iOS; se puede desactivar explícitamente. En macOS está deshabilitado incluso si se solicita activarlo. Llama a `applicationDidBecomeActive()` tras la primera configuración si la aplicación sigue activa, y en cada activación posterior. Cuando deje de estar activa, llama a:
 
 ```swift
 try await iWolfAnalyticsKIT.shared.applicationWillResignActive()
@@ -130,7 +170,7 @@ Se registra un único evento común `app_engagement` con metadata `duration_seco
 
 El SDK usa `ContinuousClock` desde iOS 16 y en macOS 14+, con `DispatchTime` como alternativa monotónica en iOS 15. No necesita timers; solo registra la diferencia entre activación y desactivación. No transmite valores absolutos del reloj monotónico.
 
-Los callbacks de ciclo de vida deben llegar en orden, serializados por el manager de la aplicación. Si la app usa escenas, el consumidor debe traducir las transiciones de escena a un único estado activo de aplicación. Antes de hacer `flush()` al entrar en background, hay que esperar al tracking pendiente y a `applicationWillResignActive()`, que persiste el evento antes de retornar. Si todavía no hay configuración, las notificaciones se ignoran; no se cuenta el tiempo anterior a la primera activación registrada. Un cierre inesperado o un error de escritura pueden perder el tramo en curso. El tiempo activo no garantiza interacción humana real.
+En la API asíncrona original los callbacks de ciclo de vida deben llegar en orden, serializados por el consumidor; la fachada `IWAnalyticsClient` se encarga de ello. Si la app usa escenas, el consumidor debe traducir las transiciones de escena a un único estado activo de aplicación. Antes de hacer `flush()` al entrar en background, hay que esperar al tracking pendiente y a `applicationWillResignActive()`, que persiste el evento antes de retornar. Si todavía no hay configuración, las notificaciones se ignoran; no se cuenta el tiempo anterior a la primera activación registrada. Un cierre inesperado o un error de escritura pueden perder el tramo en curso. El tiempo activo no garantiza interacción humana real.
 
 El Privacy Manifest declara el motivo 35F9.1 de la categoría System Boot Time para la medición local de intervalos; solo se transmite la duración transcurrida.
 
@@ -211,7 +251,7 @@ La aplicación es la prioridad: registrar un evento no debe obligar a esperar un
 - Una inicialización que falla después de persistir app_open puede dejar ese evento en cola; un nuevo intento puede añadir otro. No se promete una transacción de arranque completa.
 - Una cola ilegible puede impedir configurar Analytics; a diferencia de Remote Config no se descarta automáticamente. No hay cuota de disco o política de expiración de cola documentada en el código actual.
 - La deduplicación local no garantiza entrega exactamente una vez: un servidor puede aceptar una petición cuya respuesta se pierde. La idempotencia final depende del backend.
-- Capturar los errores de configure/track en la capa de aplicación; no usar try! para operaciones de almacenamiento. La persistencia local síncrona dentro del actor tiene coste de I/O y serialización.
+- Con la API asíncrona original, capturar los errores de configure/track; la fachada los registra en DEBUG. No usar try! para operaciones de almacenamiento. La persistencia local síncrona dentro del actor tiene coste de I/O y serialización.
 - La protección de reservas se basa en el flujo de producción serializado por sync; no se ofrece reserveBatches como API pública concurrente independiente.
 
 ## Pruebas
